@@ -374,8 +374,12 @@ pub fn run_native() {
     std::thread::Builder::new()
         .name("theme-warm".into())
         .spawn(|| {
-            for dark in [true, false] {
-                session_view::palette::kit(session_view::palette::pal(dark));
+            // shuv1337 fork: the default theme is S2Code Dark, so warm it beside OpenCode's.
+            for id in [session_view::themes::BASE, session_view::themes::DEFAULT] {
+                session_view::themes::set_active(id);
+                for dark in [true, false] {
+                    session_view::palette::kit(session_view::palette::pal(dark));
+                }
             }
         })
         .ok();

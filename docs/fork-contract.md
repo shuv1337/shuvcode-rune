@@ -125,6 +125,18 @@ comments so every `upstream/dev` merge is predictable:
    - Window title, bundle ID, URL scheme, Linux `.desktop`/`WM_CLASS`/package,
      and `shuvcode-rune` app data/config/cache/log directories so
      `Shuvcode (Rune)` can coexist cleanly beside `OpenCode (Rune)`.
+5. **Bundled S2Code Dark theme as the default**:
+   - `apps/desktop/assets/shuvcode-themes.json`: the fork's own themes in
+     `themes.json`'s shape, kept out of `themes.json` so upstream can keep
+     regenerating that file with `apps/desktop/tools/themes.ts`. It carries
+     `S2Code Dark` (`s2-dark`): the shared Rune-fleet obsidian-slate ladder
+     (`#0c1119` canvas, `#121923` sidebar, `#161d28` surface, `#1b232f` /
+     `#1f2835` raised) with a steel-blue `#60a5fa` accent and no purple or
+     indigo tints. Its light appearance is OpenCode's own.
+   - `crates/opencode-ui/src/themes.rs`: `BASE` (`oc-2`, OpenCode) stays the
+     theme every other lays its tokens over and the picker lists first;
+     `DEFAULT` is `s2-dark`, the theme a new profile starts in and an unknown
+     saved id falls back to. Every built-in theme stays in the picker.
 
 ## Regular Upstream Sync Policy
 
@@ -140,7 +152,7 @@ Keep `dev` in sync with `upstream/dev` regularly using plain `git` and
    ```sh
    scripts/fork-sync.sh --merge
    ```
-3. Resolve any conflicts by preserving the four deliberate deltas and the
+3. Resolve any conflicts by preserving the five deliberate deltas and the
    canonical identity table above while accepting upstream changes everywhere
    else.
 4. Run validation gates:
