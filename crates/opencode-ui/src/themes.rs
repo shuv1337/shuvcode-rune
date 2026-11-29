@@ -1,7 +1,11 @@
 //! Desktop's colour themes (Settings › Appearance › Theme). `assets/themes.json` holds each
 //! of Desktop's theme files resolved as Desktop resolves them (`tools/themes.ts`), so a theme
-//! here paints what it paints there. The default, OpenCode, keeps `assets/theme.json` and
+//! here paints what it paints there. The base, OpenCode, keeps `assets/theme.json` and
 //! takes only its code colours from there.
+//!
+//! shuv1337 fork: `assets/shuvcode-themes.json` adds the fork's own themes (S2Code Dark) in
+//! the same shape, kept out of `themes.json` so `tools/themes.ts` can regenerate that file
+//! from upstream without dropping them, and S2Code Dark is the default.
 //!
 //! The chosen theme is per thread, like Rune's blend mode: the view reads it through
 //! `palette::pal`, and tests on other threads keep the default.
@@ -13,9 +17,16 @@ use std::sync::{OnceLock, RwLock};
 use serde_json::{Map, Value};
 
 const THEMES: &str = include_str!("../../../apps/desktop/assets/themes.json");
+// shuv1337 fork: the fork's own themes, laid over OpenCode's tokens like Desktop's.
+const FORK_THEMES: &str = include_str!("../../../apps/desktop/assets/shuvcode-themes.json");
 
-/// Desktop's id for its default theme.
-pub const DEFAULT: &str = "oc-2";
+/// Desktop's id for its default theme: OpenCode, which every other lays its tokens over and the
+/// picker lists first.
+pub const BASE: &str = "oc-2";
+
+/// shuv1337 fork: the theme a new profile starts in, and an unknown saved id falls back to:
+/// S2Code Dark (`assets/shuvcode-themes.json`).
+pub const DEFAULT: &str = "s2-dark";
 
 pub struct Info {
     pub id: String,
@@ -51,31 +62,40 @@ struct Head {
     name: String,
 }
 
+/// Each theme's head in `src` (a `themes.json`-shaped list) with its element's own text, so one
+/// theme can be read alone later.
+fn heads(file: &str, src: &'static str) -> Vec<(Head, &'static str)> {
+    let mut rest = src.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("{file}: not a list"));
+    let mut list: Vec<(Head, &'static str)> = Vec::new();
+    loop {
+        rest = rest.trim_start().trim_start_matches(',').trim_start();
+        if rest.is_empty() || rest.starts_with(']') {
+            break;
+        }
+        let mut one = serde_json::Deserializer::from_str(rest).into_iter::<Head>();
+        let head = match one.next() {
+            Some(Ok(head)) => head,
+            Some(Err(e)) => panic!("{file}: {e}"),
+            None => break,
+        };
+        let (json, after) = rest.split_at(one.byte_offset());
+        list.push((head, json));
+        rest = after;
+    }
+    list
+}
+
 fn desktop() -> &'static [Info] {
     static ALL: OnceLock<Vec<Info>> = OnceLock::new();
     ALL.get_or_init(|| {
-        // Each element's own text, so one theme can be read alone later.
-        let mut rest = THEMES.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("themes.json: not a list"));
-        let mut list: Vec<(Head, &'static str)> = Vec::new();
-        loop {
-            rest = rest.trim_start().trim_start_matches(',').trim_start();
-            if rest.is_empty() || rest.starts_with(']') {
-                break;
-            }
-            let mut one = serde_json::Deserializer::from_str(rest).into_iter::<Head>();
-            let head = match one.next() {
-                Some(Ok(head)) => head,
-                Some(Err(e)) => panic!("themes.json: {e}"),
-                None => break,
-            };
-            let (json, after) = rest.split_at(one.byte_offset());
-            list.push((head, json));
-            rest = after;
-        }
+        let mut list = heads("themes.json", THEMES);
+        // shuv1337 fork: the fork's themes join Desktop's in id order.
+        list.extend(heads("shuvcode-themes.json", FORK_THEMES).into_iter().filter(|(f, _)| f.id != BASE));
+        list.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
         let asset = |json| Tokens::Asset { json, read: OnceLock::new() };
-        let default = list.iter().find(|(h, _)| h.id == DEFAULT).map_or_else(|| Tokens::Given(Default::default()), |(_, json)| asset(*json));
-        std::iter::once(Info { id: DEFAULT.into(), name: "OpenCode".into(), tokens: default })
-            .chain(list.into_iter().filter(|(h, _)| h.id != DEFAULT).map(|(h, json)| Info { id: h.id, name: h.name, tokens: asset(json) }))
+        let base = list.iter().find(|(h, _)| h.id == BASE).map_or_else(|| Tokens::Given(Default::default()), |(_, json)| asset(*json));
+        std::iter::once(Info { id: BASE.into(), name: "OpenCode".into(), tokens: base })
+            .chain(list.into_iter().filter(|(h, _)| h.id != BASE).map(|(h, json)| Info { id: h.id, name: h.name, tokens: asset(json) }))
             .collect()
     })
 }
@@ -129,9 +149,11 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
 
-/// The index of `id` in [`all`], or the default's (0) for an unknown id.
+/// The index of `id` in [`all`], or [`DEFAULT`]'s for an unknown id (shuv1337 fork: S2Code
+/// Dark's rather than OpenCode's 0).
 pub fn index(id: &str) -> usize {
-    all().iter().position(|t| t.id == id).unwrap_or(0)
+    let all = all();
+    all.iter().position(|t| t.id == id).or_else(|| all.iter().position(|t| t.id == DEFAULT)).unwrap_or(0)
 }
 
 thread_local! {

@@ -13,6 +13,7 @@
   1. Never install or start a local OpenCode server (`sidecar::managed()` is always `false`; `OPENCODE_RUNE_BUNDLE_CLI` defaults to `0`).
   2. Discover `<state>/shuvcode/service.json` and `<config>/shuvcode/service.json` ahead of `opencode/`, accept non-loopback (Tailscale) `service.json` hosts with their passwords, and default fallback `DEFAULT_SERVER` to `http://127.0.0.1:4919` (`0x1337`).
   3. Never auto-update from Anomaly's `https://anoma.ly/release` feed (`features/updater/src/platform.rs`).
+  4. Bundle **S2Code Dark** (`s2-dark`, `apps/desktop/assets/shuvcode-themes.json`, kept out of upstream's generated `themes.json`) and make it `themes::DEFAULT`; `themes::BASE` (`oc-2`, OpenCode) stays the base every theme lays its tokens over.
 - **Regular upstream syncs:** run `scripts/fork-sync.sh` to inspect incoming `upstream/dev` commits and `scripts/fork-sync.sh --merge` to merge `upstream/dev`, then run `scripts/guardrails.sh` (which includes `fork-boundary`) and `scripts/clippy.sh`.
 
 ## Layout (Progressive Disclosure)

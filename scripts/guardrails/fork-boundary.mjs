@@ -109,6 +109,23 @@ mustContain("features/egg/src/view.rs", 'shuv1337 fork: "shuvcode" wordmark', "c
 mustContain("features/egg/src/draw.rs", 'shuv1337 fork: "shuvcode" logo blocks', "canonical shuvcode animated wordmark");
 mustContain("features/egg/src/pins/mod.rs", 'shuv1337 fork: the "shuvcode" wordmark', "canonical shuvcode 3D pin board");
 mustContain("features/settings/src/pages/about.rs", "['s', 'h', 'u', 'v', 'c', 'o', 'd', 'e']", "canonical shuvcode About wordmark");
+mustContain("crates/opencode-ui/src/themes.rs", 'BASE: &str = "oc-2"', "OpenCode stays the base theme every other lays its tokens over");
+mustContain("crates/opencode-ui/src/themes.rs", 'DEFAULT: &str = "s2-dark"', "fork delta: S2Code Dark is the default theme");
+mustContain("crates/opencode-ui/src/themes.rs", 'include_str!("../../../apps/desktop/assets/shuvcode-themes.json")', "fork delta: bundled fork themes");
+const forkThemes = read("apps/desktop/assets/shuvcode-themes.json");
+if (forkThemes !== null) {
+  try {
+    const list = JSON.parse(forkThemes);
+    const s2 = Array.isArray(list) ? list.find((t) => t && t.id === "s2-dark") : undefined;
+    if (!s2 || s2.name !== "S2Code Dark" || typeof s2.dark !== "object" || typeof s2.light !== "object") {
+      errors.push('apps/desktop/assets/shuvcode-themes.json: must carry { id: "s2-dark", name: "S2Code Dark", light, dark }');
+    } else if (s2.dark["background-bg-base"] !== "#0c1119ff") {
+      errors.push("apps/desktop/assets/shuvcode-themes.json: S2Code Dark canvas (background-bg-base) must stay #0c1119");
+    }
+  } catch (e) {
+    errors.push(`apps/desktop/assets/shuvcode-themes.json: ${e.message}`);
+  }
+}
 const updaterPlatform = read("features/updater/src/platform.rs");
 if (updaterPlatform !== null && !/fn fork_updater_enabled\(\) -> bool \{\s*(?:\/\/[^\n]*\n\s*)*false\s*\}/.test(updaterPlatform)) {
   errors.push("features/updater/src/platform.rs: fork_updater_enabled() must return false so fork never auto-updates from anoma.ly");
