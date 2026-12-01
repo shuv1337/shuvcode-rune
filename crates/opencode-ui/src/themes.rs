@@ -219,7 +219,8 @@ thread_local! {
 }
 
 /// The theme `palette::pal` paints with on this thread, as an index into [`all`].
-/// Falls back to [`DEFAULT`] if removing a plugin theme leaves the index out of range.
+/// Falls back to [`DEFAULT`] if removing a plugin theme leaves the index out of range,
+/// as on Desktop (`packages/ui/src/theme/machine.ts`), using the fork's default.
 pub fn active() -> usize {
     let idx = ACTIVE.with(Cell::get);
     if idx < all().len() { idx } else { index(DEFAULT) }
