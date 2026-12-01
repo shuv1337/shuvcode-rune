@@ -41,7 +41,8 @@ pub(crate) fn collect_thread_heap() {
 }
 
 /// `App::rest`: mimalloc collects this thread's heap and purges every free page now; on Windows
-/// the process heap compacts too.
+/// the process heap compacts too. (On Linux/glibc, Rune's own rest trim reclaims C-library arenas
+/// off the UI thread via `App::trim_c_heap_at_rest(true)`.)
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 pub(crate) fn purge_free_pages() {
@@ -168,12 +169,12 @@ const FONT_FILES: &[&str] = &[
     "CommitMono-700-Italic.otf",
 ];
 #[cfg(bundle_assets)]
-fn fonts() -> &'static [&'static [u8]] {
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
     static MAPPED: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
     MAPPED.get_or_init(|| FONT_FILES.iter().filter_map(|file| crate::bundle::map(&format!("fonts/{file}"))).collect())
 }
 #[cfg(not(bundle_assets))]
-fn fonts() -> &'static [&'static [u8]] {
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
     FONTS
 }
 /// In a browser, only the fonts the default appearance draws in: the page fetches OpenMono's italic
@@ -220,13 +221,19 @@ pub(crate) fn spec(init: fn() -> App) -> AppSpec<App> {
 /// The app as it runs: its history, its storybook (⌘⇧D), its window chrome, and Rune's native
 /// Metal backend (`RUNE_GPU_BACKEND=wgpu` draws with wgpu again, no rebuild).
 pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec).color_scheme(appearance::launch_color_scheme());
     // Office pages draw their Vello scenes into effect slots, and the new-session Easter egg its
     // pins and lodger; a window without one draws as Rune's default frame does.
     let app = app.compositor(compositor::AppCompositor::default());
     menubar::install(
         app
             .gpu_backend(rune::GpuBackend::Metal)
+            // Windows: opt into Rune's drag-only synchronized resize path so top/left-edge drags
+            // keep text anchored instead of lurching and right/bottom expansion stays in step with
+            // the border instead of exposing a black gap (`RUNE_RESIZE_SYNC=0` stays an
+            // unconditional runtime kill switch; ignored on macOS, Linux, web, headless, overlays,
+            // and non-eligible Windows adapters).
+            .resize_sync(rune::ResizeSync::On)
             .playground(stories::playground())
             .on_ime(|s, ime, _| s.panels_ime(ime))
             .on_open_url(deep_links::open)
@@ -244,6 +251,9 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             // the window rests (opt-in since rune#2006, per effect since rune#2011), so the button's
             // first showing in a scroll does not wait for the GPU driver (about 80 to 100 ms on a
             // cold shader cache). Nothing else is named: no layer blur, no blend is compiled ahead.
+            // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
+            // glibc while Rust uses mimalloc; opt in to Rune's rest-only off-UI-thread malloc_trim.
+            .trim_c_heap_at_rest(true)
             .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
             .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
             .chrome(rune::Chrome {
@@ -267,10 +277,15 @@ thread_local! {
 /// idle one can't hold it.
 #[cfg(not(target_arch = "wasm32"))]
 fn quit_last() {
-    // Release any threads waiting on local server startup without stopping the detached daemon.
-    servers::sidecar::dispose();
+    // Run plugin `App.BeforeQuit` / `ctx.Disposing("quit")`, flush detached spawns, and clean temp dirs.
+    plugin_host::finish_app_quit();
+    // Release waiters on local server startup and stop the local daemon when the user turned
+    // off "Keep running in the background" (`opencode#66499`).
+    servers::sidecar::shutdown_on_quit(background_notice::should_stop_service_on_quit());
     // First, so its threads have left their writes by the time the process ends.
     browser_pane::installer::quit();
+    #[cfg(feature = "office")]
+    office::quit();
     rune::marks::mark("browser.engine.stopped");
     // Landed and closed: the file's lock goes before the update helper takes over.
     storage::close();
@@ -316,6 +331,8 @@ pub fn run_native() {
     #[cfg(windows)]
     launch::warm_gpu_if_asked();
     commit_pages_on_demand();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    shell::memory_reclaim::bound_glibc_arenas();
     #[cfg(feature = "alloc-sites")]
     plugin_host::memory::register_reports();
     // A debug build COM starts for a proof's scratch toast activator (`LocalServer32`, whose
@@ -356,13 +373,15 @@ pub fn run_native() {
     // Only an argument on the app's own scheme is a link (`deep_links`): the value of
     // `--server http://…` isn't one, and a second launch with it still brings the window forward.
     rune::url_schemes([launch::product().scheme()]);
-    if !headless() && !rune::single_instance(&launch::instance_id()) {
+    // Drive's runs are their own instance, in folders of their own (`launch::drive`).
+    let drive = launch::drive::requested();
+    if !headless() && !drive && !rune::single_instance(&launch::instance_id()) {
         return launch::trace::finish(0);
     }
     storage::claimed();
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`).
-    if !headless() {
+    if !headless() && !drive {
         servers::sidecar::start();
         launch::head_start();
     }
@@ -388,7 +407,7 @@ pub fn run_native() {
     // open instead of making it; a window does so only in a harness run rooted in its own folders,
     // to a log inside that root.
     harness_log::configure(
-        cfg!(debug_assertions) || headless(),
+        cfg!(debug_assertions) || headless() || drive,
         harness_writes()
             .then(|| std::env::var_os("RUNE_DIRS_ROOT"))
             .flatten()
@@ -396,10 +415,17 @@ pub fn run_native() {
             .map(std::path::PathBuf::from)
             .as_deref(),
     );
-    // Where the browser engine lives follows this app's data root (no I/O until a page opens).
-    #[cfg(any(target_os = "macos", windows))]
+    // Where the browser and office engines live follows this app's data root (no I/O until opened).
     if let Some(engine) = dirs::engine() {
-        browser_pane::installer::set_home(engine);
+        #[cfg(any(target_os = "macos", windows))]
+        browser_pane::installer::set_home(engine.clone());
+        #[cfg(feature = "office")]
+        office::engine::set_home(engine);
+    }
+    // Drive's run has no window: none of a window launch's platform hooks (the Mac app's launch,
+    // the notification identity, the GPU warm-up, the app icon) apply.
+    if drive {
+        return launch::drive::run();
     }
     telemetry::startup("launch.platform", rune_mac::launch);
     telemetry::startup("launch.notifications", notifications::identify);
@@ -451,18 +477,26 @@ pub fn run_native() {
             files::trace::frame(f);
         })
         .on_frame_drawn(move |rt| {
-            if let Some(hz) = display_hz.get() { rt.state.workspace_panes.browser.host.set_display_hz(hz); }
+            if let Some(hz) = display_hz.get() {
+                rt.state.set_display_hz(hz);
+                rt.state.workspace_panes.browser.host.set_display_hz(hz);
+            }
             drawn.drawn(rt);
             if let Some(frame) = telemetry::last_frame() { telemetry::drawn(rt.state.painted_session(), frame); }
             motion_log.frame(rt);
         })
         .on_close(|s, _| {
+            plugin_host::on_app_before_quit(Some(s));
+            plugin_host::dispose_window(s, opencode_plugin_spec::DisposeReason::Quit);
+            plugin_host::aux_windows::close_all(s);
+            plugin_host::native::embeds::close_all(s);
             let scheduler = s.kernel.scheduler.clone();
             scheduler.run_close(s);
             s.save_on_close();
         })
         .on_rest(App::rest);
     app.run();
+    plugin_host::finish_app_quit();
     storage::close();
     diagnostics.shutdown();
     // A headless run's marks too (`--launch-trace`): the harness's realtime probes, such as the

@@ -135,7 +135,7 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     page = page.child(col().key("home-body").w_full().grow(1.0).shrink().min_h(0.0).child(scroller).children(tip::tip(s, p)));
     if tier == Tier::Medium && !project_scope {
         // `hidden shrink-0 px-3 py-2 md:block lg:hidden`: a row, Settings and Help at its ends.
-        page = page.child(projects::utility(s, p, false).key("home-utility-foot").px(12.0).py(8.0));
+        page = page.child(projects::utility(p, false).key("home-utility-foot").px(12.0).py(8.0));
     }
     page
 }
@@ -165,8 +165,10 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
         .pb(if tier == Tier::Narrow { 4.0 } else { 12.0 })
         .fill(p.bg_base)
         .sticky_top(0.0);
+    let home_main = crate::plugin_host::home_main_slots(s, p);
+    let show_new_btn = !groups.is_empty() && can_create;
     header = header.child(search::field(s, p, selected, width, window_h, tier == Tier::Narrow, scoped));
-    if !groups.is_empty() && can_create {
+    if show_new_btn && home_main.is_empty() {
         // `absolute right-0 top-[108px] z-20`: on the first group's line, staying while the list
         // scrolls, under the search's results (`z-30`), and after the search in Tab order, as in
         // Desktop's DOM. `right-0` is physical, so it stays on the right right to left as well.
@@ -185,9 +187,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     }
     // Headers and rows are siblings, as Desktop's are, so a stuck header stays until the next
     // one, drawn over it, takes its place; its title fades out as that one comes up
-    // (`home/scroll.ts`: by `stickyTop + 16` against the next header's offset in the list, which
-    // starts `list_top` down the page, over 16).
-    let list_top = tier.header_top() - if tier == Tier::Narrow { 4.0 } else { 12.0 };
+    // (`packages/app/src/home/scroll.ts`: `fadeEnd = stickyTop + 16` over 16, opencode#64665).
     let row_of = |ses: &SessionInfo| {
         let index = nav_ids.iter().position(|x| x == &ses.id).unwrap_or(0);
         list_row(s, p, ses, &nav_ids, index, show_project, labels_w, tier)
@@ -195,7 +195,7 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     for (n, group) in groups.iter().enumerate() {
         let title = group.title;
         // `sticky h-7 ps-1.5 md:ps-3`, the label `text-muted [font-weight:440]`.
-        let head = row()
+        let mut head = row()
             .key(format!("h-{title}"))
             .w_full()
             .h(28.0)
@@ -203,13 +203,17 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
             .center_y()
             .fill(p.bg_base)
             .sticky_top(tier.header_top())
-            .stuck_fade(list_top + 16.0, 16.0)
-            .child(text(title).font(HOME).color(p.muted))
-            // `.home-session-group-header::before` and `::after` (`index.css:208-245`): a 12 pt
-            // cover over the gap above it, and a 16 pt eased gradient into the rows under it; only
-            // the title fades as the next header comes up.
-            .child(el().key("cover").absolute(0.0, -12.0).w_full().h(12.0).fill(p.bg_base))
-            .child(el().key("shade").absolute(0.0, 28.0).w_full().h(16.0).linear_gradient(std::f32::consts::PI, session_view::style::eased_fade(p.bg_base)));
+            .stuck_fade(16.0, 16.0)
+            .child(text(title).font(HOME).color(p.muted));
+        if n == 0 {
+            // Only the first header carries `.home-session-group-header::before` and `::after`
+            // (`packages/app/src/home/sessions/view.tsx` `elevated={index === 0}`,
+            // `index.css:208-245`): a 12 pt cover above and 16 pt eased gradient below. It stays
+            // stuck behind later headers while rising headers keep clear of the fading title.
+            head = head
+                .child(el().key("cover").absolute(0.0, -12.0).w_full().h(12.0).fill(p.bg_base))
+                .child(el().key("shade").absolute(0.0, 28.0).w_full().h(16.0).linear_gradient(std::f32::consts::PI, session_view::style::eased_fade(p.bg_base)));
+        }
         // `gap-px pt-2 md:pt-4`, `mb-6` but the last. Rows are the list's own children, so one
         // that changes day glides to its new group rather than leaving one and entering another.
         list = list.child(head).child(el().key(format!("pad-{title}")).w_full().h(if tier == Tier::Narrow { 8.0 } else { 16.0 }));
@@ -262,9 +266,21 @@ fn sessions_column(s: &App, p: &Pal, selected: Option<&model::Project>, tier: Ti
     };
     // `HomeSessionsView`'s `<section>` reveals the page's thumb (`thumbHoverTarget`). Only the
     // wide grid caps it (`lg:grid-cols-[280px_minmax(0,720px)]`); below that it takes the grid.
+    // When `home.main` slots are present, anchor `new_session_button` to the top of the session
+    // list instead of hanging it off the sticky search header over the plugin slot content.
+    let list = if show_new_btn && !home_main.is_empty() {
+        let btn_top = if tier == Tier::Narrow { 4.0 } else { 12.0 };
+        col().key("home-list-wrap").w_full().child(list).child(new_session_button(p).pin(None, Some(btn_top), Some(0.0), None))
+    } else {
+        list
+    };
     let column = col().key("home-column").grow(1.0).shrink().min_w(0.0);
     let column = if tier == Tier::Wide { column.max_w(SESSIONS_MAX) } else { column };
-    column.child(header).child(list).scroll_bar_hover("home")
+    column
+        .child(header)
+        .children((!home_main.is_empty()).then(|| col().key("plugin-home-main").w_full().pb(12.0).gap(8.0).children(home_main)))
+        .child(list)
+        .scroll_bar_hover("home")
 }
 
 /// The ghost-muted New session button (`h-7 px-2 [font-weight:530]`, the `edit` icon).
@@ -419,6 +435,11 @@ fn list_row(s: &App, p: &Pal, ses: &SessionInfo, nav_ids: &std::rc::Rc<Vec<Strin
         Some(field) => row().key("labels").grow(1.0).shrink().min_w(0.0).gap(ROW_GAP).center_y().child(field).children(parts.project),
         None => {
             r = r.pointer_buttons([rune::PointerButton::Middle]).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                if s.session(&id).is_none()
+                    && let Some(ses) = s.kernel.slots.get(&crate::home_search::HOME_SEARCH).project_sessions.session(&id).cloned()
+                {
+                    s.sessions.push(ses);
+                }
                 if opens_in_background(tx) {
                     return s.open_in_background(&id);
                 }

@@ -39,7 +39,7 @@ pub(crate) type AnswerEntry = (u64, Option<Data>, Vec<cx::Dep>);
 pub(crate) fn answer(app: &App, i: usize, key: &str, f: &Function, args: impl mlua::IntoLuaMulti) -> Option<Data> {
     use std::hash::{Hash, Hasher};
     let p = &app.plugins.list[i];
-    let script = p.script()?;
+    let script = p.adopted_script()?;
     let base = |deps: &[cx::Dep]| {
         let mut h = std::hash::DefaultHasher::new();
         (p.half.surface_version(Some(script)), epoch(), cx::stamp(app, deps)).hash(&mut h);
@@ -173,7 +173,7 @@ pub(crate) struct Listed {
 /// tabs changed, or something the last call read did: the strip is built every frame, and an
 /// unchanged frame enters no VM.
 fn listed(app: &App, owner: &Plugin, list: &Function, plugin: &str, panel: &str, session: &str, open: &[String]) -> Vec<PanelTab> {
-    let Some(script) = owner.script() else { return Vec::new() };
+    let Some(script) = owner.adopted_script() else { return Vec::new() };
     let mut h = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(&(owner.half.surface_version(Some(script)), open), &mut h);
     let asked = std::hash::Hasher::finish(&h);
@@ -248,7 +248,14 @@ pub fn render(app: &App, p: &Pal, ctx: &PanelViewCtx) -> El {
             self.0.replace(self.1);
         }
     }
+    struct RestoreWidth<'a>(&'a std::cell::Cell<f32>, f32);
+    impl Drop for RestoreWidth<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
     let _restore_scale = RestoreScale(&app.plugins.panel_scale, app.plugins.panel_scale.replace(ctx.env_scale));
+    let _restore_width = RestoreWidth(&app.plugins.panel_width, app.plugins.panel_width.replace(ctx.pane_size.0));
     let mut data = props(app, &all[k], ctx.session_id, &ctx.tab.id, ctx.visible, placement, ctx.pane_size);
     // The nested view it opened in the More drawer (`Layout:OpenDrawerView`).
     let more = &app.layout.narrow.more;
@@ -393,7 +400,7 @@ pub fn focused(app: &mut App, plugin: &str, session: &str, tab: &str, restored: 
     if let Data::Map(m) = &mut data {
         m.insert("restored".into(), Data::Bool(restored || app.kernel.slots.get(&crate::panels::SIDE).background_open.is_active()));
     }
-    if let Some(script) = app.plugins.list[i].script() {
+    if let Some(script) = app.plugins.list[i].adopted_script() {
         cx::enter(app, || script.spawn_fn(f, data, None).ok());
     }
     app.plugins.asked.set(true);
@@ -422,7 +429,7 @@ pub fn closed_info(app: &App, plugin: &str, session: &str, tab: &PanelTabDesc) -
     let closed = match &all[k].closed_tab {
         Some(f) => {
             let props = props(app, &all[k], session, &tab.id, false, "side", (0.0, 0.0));
-            let answer = app.plugins.list[i].script().and_then(|s| cx::enter(app, || s.eval_fn::<Data>(f, props).ok()));
+            let answer = app.plugins.list[i].adopted_script().and_then(|s| cx::enter(app, || s.eval_fn::<Data>(f, props).ok()));
             match answer.and_then(|d| d.decode::<opencode_plugin_spec::ClosedTab>().ok()) {
                 Some(c) => c,
                 None => return ClosedTabInfo::Deny,

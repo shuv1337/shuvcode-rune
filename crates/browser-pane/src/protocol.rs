@@ -112,7 +112,8 @@ pub struct TabSnapshot {
     /// Counts main-frame document loads (`on_load_start`); unchanged by same-document URL changes.
     #[serde(default)]
     pub document: u64,
-    /// Whether this tab is currently producing audible audio (reserved for Phase 2 hibernation protection).
+    /// Whether this tab has active audio playback (`HTMLMediaElement` / `AudioContext` via
+    /// `TabMediaGate`) or active camera/microphone capture (`DisplayHandler::on_media_access_change`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audible: bool,
 }
@@ -231,6 +232,17 @@ pub enum HostMsg {
         tab_id: u64,
         active: bool,
     },
+    /// Freezes (`frozen: true`) or unfreezes (`frozen: false`) a hidden tab via Chromium Page
+    /// Lifecycle (`Page.setWebLifecycleState("frozen")`).
+    FreezeTab {
+        tab_id: u64,
+        frozen: bool,
+    },
+    /// Closes the underlying CEF browser for `tab_id` to reclaim its renderer process while
+    /// preserving completed downloads, staged uploads, and `ExtensionHost` discarded tab state.
+    HibernateTab {
+        tab_id: u64,
+    },
     Navigate {
         tab_id: u64,
         url: String,
@@ -304,6 +316,18 @@ pub enum HostMsg {
     EditCmd {
         tab_id: u64,
         cmd: String,
+    },
+    /// Reads the focused frame's selected text (and deletes it when `cut` and editable) without
+    /// touching CEF's OS clipboard; emits `EngineMsg::CopiedText` (#1308).
+    CopySelection {
+        tab_id: u64,
+        cut: bool,
+    },
+    /// Inserts plain text from the host clipboard into the focused frame without reading CEF's
+    /// OS clipboard (#1308).
+    PasteText {
+        tab_id: u64,
+        text: String,
     },
     Ime {
         tab_id: u64,
@@ -574,6 +598,16 @@ pub enum EngineMsg {
         /// The engine supports `SetVisibleTabs` and `SetTabUnthrottled` tab visibility lifecycle.
         #[serde(default)]
         tab_lifecycle: bool,
+        /// The engine supports `FreezeTab`, `HibernateTab`, and `ExtensionWakeTab`.
+        #[serde(default)]
+        tab_hibernation: bool,
+        /// The engine supports host-bridged text copy/cut/paste (`CopySelection`, `PasteText`,
+        /// `CopiedText`, and `ContextMenuCommand::{CopyToHost, CutToHost}`).
+        #[serde(default)]
+        host_clipboard: bool,
+        /// Linux: CEF initialized with X11 Ozone (`ozone-platform=x11`), whose clipboard is X11.
+        #[serde(default)]
+        x11_clipboard: bool,
     },
     ProfileCookies {
         request_id: u64,
@@ -684,6 +718,17 @@ pub enum EngineMsg {
     CopiedImage {
         tab_id: u64,
         png_b64: String,
+    },
+    /// Copy image failed after its fallbacks; `reason` is a short machine token (e.g. `"too_large"`).
+    CopyImageFailed {
+        tab_id: u64,
+        #[serde(default)]
+        reason: String,
+    },
+    /// Selected text copied or cut by the user for the host app's clipboard (#1308).
+    CopiedText {
+        tab_id: u64,
+        text: String,
     },
     /// A tab whose first navigation became the person's download, now placed (or cancelled).
     DownloadOnlyTab {
@@ -806,6 +851,17 @@ pub enum EngineMsg {
     },
     ExtensionFocusTab {
         tab_id: u64,
+    },
+    /// An extension targeted a discarded (hibernated) tab (`chrome.tabs.{update,reload,highlight}`);
+    /// asks the app to wake `tab_id` and apply the requested focus/navigation/reload.
+    ExtensionWakeTab {
+        tab_id: u64,
+        #[serde(default)]
+        focus: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default)]
+        reload: bool,
     },
     ExtensionFiltersReady,
     ExtensionUninstalled {
@@ -1159,6 +1215,10 @@ pub enum ContextMenuCommand {
     HardReload,
     Cut,
     Copy,
+    /// Cut routed through the host clipboard (`CopiedText` + `frame.del()`, never touching X11).
+    CutToHost,
+    /// Copy routed through the host clipboard (`CopiedText`, never touching X11).
+    CopyToHost,
     Paste,
     PastePlain,
     SelectAll,

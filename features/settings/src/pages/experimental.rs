@@ -10,16 +10,12 @@ use super::{header, page, select};
 use crate::host::SettingsHost;
 use crate::{Choice as _, Organize, change_settings, list, setting, switch};
 
-fn toggle_new_question_ui(s: &mut dyn SettingsHost) {
-    change_settings(s, |x| x.new_question_ui = !x.new_question_ui);
+fn toggle_question_composer(s: &mut dyn SettingsHost) {
+    change_settings(s, |x| x.question_composer = Some(!x.question_composer()));
 }
 
 fn toggle_tab_groups(s: &mut dyn SettingsHost) {
     change_settings(s, |x| x.tab_groups = Some(!x.tab_groups()));
-}
-
-fn toggle_automations(s: &mut dyn SettingsHost) {
-    change_settings(s, |x| x.automations = Some(!x.automations()));
 }
 
 fn toggle_sidebar_sections(s: &mut dyn SettingsHost) {
@@ -27,7 +23,11 @@ fn toggle_sidebar_sections(s: &mut dyn SettingsHost) {
 }
 
 fn toggle_smooth_timeline(s: &mut dyn SettingsHost) {
-    change_settings(s, |x| x.smooth_timeline = !x.smooth_timeline);
+    change_settings(s, |x| x.smooth_timeline = Some(!x.smooth_timeline()));
+}
+
+fn toggle_new_code_mode_timeline(s: &mut dyn SettingsHost) {
+    change_settings(s, |x| x.new_code_mode_timeline = Some(!x.new_code_mode_timeline()));
 }
 
 fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
@@ -37,7 +37,7 @@ fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let st = s.settings();
-    let rows = vec![
+    let mut rows = vec![
         (
             "settings-tab-groups",
             setting(
@@ -69,23 +69,23 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
             ),
         ),
         (
-            "settings-automations",
+            "settings-question-composer",
             setting(
                 p,
-                "settings-automations",
-                t!("settings.experimental.row.automations.title"),
-                t!("settings.experimental.row.automations.description"),
-                switch(p, "automations-switch", st.automations()).on_press(|s: &mut H| toggle_automations(s)),
+                "settings-question-composer",
+                t!("settings.experimental.row.questionComposer.title"),
+                t!("settings.experimental.row.questionComposer.description"),
+                switch(p, "question-composer-switch", st.question_composer()).on_press(|s: &mut H| toggle_question_composer(s)),
             ),
         ),
         (
-            "settings-new-question-ui",
+            "settings-new-code-mode-timeline",
             setting(
                 p,
-                "settings-new-question-ui",
-                t!("settings.experimental.row.newQuestionUI.title"),
-                t!("settings.experimental.row.newQuestionUI.description"),
-                switch(p, "new-question-ui-switch", st.new_question_ui).on_press(|s: &mut H| toggle_new_question_ui(s)),
+                "settings-new-code-mode-timeline",
+                t!("settings.experimental.row.newCodeModeTimeline.title"),
+                t!("settings.experimental.row.newCodeModeTimeline.description"),
+                switch(p, "new-code-mode-timeline-switch", st.new_code_mode_timeline()).on_press(|s: &mut H| toggle_new_code_mode_timeline(s)),
             ),
         ),
         (
@@ -95,10 +95,13 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 "settings-smooth-timeline",
                 t!("rune.settings.experimental.row.smoothTimeline.title"),
                 t!("rune.settings.experimental.row.smoothTimeline.description"),
-                switch(p, "smooth-timeline-switch", st.smooth_timeline).on_press(|s: &mut H| toggle_smooth_timeline(s)),
+                switch(p, "smooth-timeline-switch", st.smooth_timeline()).on_press(|s: &mut H| toggle_smooth_timeline(s)),
             ),
         ),
     ];
+    if !crate::question_composer_available() {
+        rows.retain(|(id, _)| *id != "settings-question-composer");
+    }
     let developer = s.developer_section(p).map(|section| super::revealable(s, p, "record-glitches", 0.0, section));
     let body = col()
         .w_full()

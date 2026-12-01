@@ -35,7 +35,7 @@ pub use host::{
     build_version, configure,
 };
 pub use jobs::{SettingsJob, SettingsReply, SettingsRequest, apply_reply, execute_request};
-pub use prefs::{BackgroundActivity, Choice, FollowUp, Navigation, Organize, QuestionSubmitKey, SOUNDS, Sounds, StartIn, TabGrouping, TimelineWidth, TitlebarPosition, Worktree};
+pub use prefs::{BackgroundActivity, Choice, FileLinks, FollowUp, Navigation, Organize, QuestionSubmitKey, SOUNDS, Sounds, StartIn, TabGrouping, TimelineWidth, TitlebarPosition, Worktree};
 pub use types::{
     CODE_FONTS, DockPlacement, Font, NotifyKind, NotifyKinds, ReduceMotion, Scheme, TERMINAL_FONTS, TabLayout, TerminalMarkShell, TextRenderer, UI_FONTS, ZOOM_LEVELS, ZOOM_MAX, ZOOM_MIN,
     css_family, custom_name, font_index, step_zoom,
@@ -67,6 +67,8 @@ impl SettingsScreen {
         *self = if open { Self::Open } else { Self::Closed };
     }
 }
+
+pub use prefs::question_composer_available;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -110,21 +112,18 @@ pub struct Settings {
     pub tab_grouping: TabGrouping,
     /// One side panel open state for every session tab instead of one per tab (`general.sharedSidePanel`, #64950).
     pub shared_side_panel: bool,
-    /// Questions take the keyboard-first dock instead of Classic (Desktop's `general.newQuestionUI`,
-    /// Settings › Experimental › New question UI). Off unless turned on, as there.
-    pub new_question_ui: bool,
-    /// Experimental side tab groups (`general.tabGroups`, #64407): `None` until toggled,
-    /// defaulting to `false` across all packaged builds (`local`, `dev`, `beta`, `prod`) to match
-    /// upstream `settings/model.tsx:460-463` (`import.meta.env.DEV && VITE_OPENCODE_TEST_FIXTURES !== "1"`).
+    /// Questions answer from the composer instead of Classic (Desktop's `general.questionComposer`,
+    /// Settings › Experimental › New question UI, `opencode#66825`). Only local and dev builds offer
+    /// it, on by default there.
+    pub question_composer: Option<bool>,
+    /// Experimental side tab groups (`general.tabGroups`, #64407): opt-in (`false` by default).
     pub tab_groups: Option<bool>,
-    /// Experimental Automations screen in sidebar and Home (`general.automations`, opencode#66393):
-    /// `None` until toggled, defaulting to `false` in packaged builds.
-    pub automations: Option<bool>,
-    /// Experimental › Sidebar sections (Rune's own, `rune.settings`): multi-select on side tabs,
-    /// batch actions and minimal collapsible section headers. `None` until toggled; off by default.
+    /// Experimental › Sidebar sections (`rune.settings`): opt-in.
     pub sidebar_sections: Option<bool>,
-    /// Ease a live delivery into place: the Pending label, the tray's room and joined prompts.
-    pub smooth_timeline: bool,
+    /// Smooth timeline motion (`smoothTimelineV2`, default false). Read [`Settings::smooth_timeline`].
+    pub smooth_timeline: Option<bool>,
+    /// Flatten Code Mode scripts into native rows (`newCodeModeTimeline`, `opencode#67515`).
+    pub new_code_mode_timeline: Option<bool>,
     /// macOS: Option in the terminal is Meta (Esc and the key, for a shell's word motions) instead
     /// of typing the layout's character. Off by default.
     pub terminal_option_meta: bool,
@@ -149,6 +148,10 @@ pub struct Settings {
     pub pinch_zoom: bool,
     /// Underline misspelt words while typing (Desktop's `spellcheck`); on by default.
     pub spellcheck: bool,
+    /// Keep background service running after quit (`keep-running.ts`, opencode#66499); default true.
+    pub keep_service_running: bool,
+    /// First-quit background-service notice answered/skipped (`background-notice-machine.ts`).
+    pub background_notice_shown: bool,
     /// The dictionaries a text field's Spellcheck Languages menu chose (Desktop's
     /// `spellcheckLanguages`); none follows the system languages.
     pub spellcheck_languages: Vec<String>,
@@ -175,6 +178,8 @@ pub struct Settings {
     pub background_activity: BackgroundActivity,
     pub turn_diffs: bool,
     pub wrap_code_blocks: bool,
+    /// Preferences › Timeline › Open file links in (Rune's own `fileLinks`).
+    pub file_links: FileLinks,
 }
 
 impl Default for Settings {
@@ -203,11 +208,11 @@ impl Default for Settings {
             navigation: Navigation::default(),
             tab_grouping: TabGrouping::default(),
             shared_side_panel: false,
-            new_question_ui: false,
+            question_composer: None,
             tab_groups: None,
-            automations: None,
             sidebar_sections: None,
-            smooth_timeline: false,
+            smooth_timeline: None,
+            new_code_mode_timeline: None,
             terminal_option_meta: false,
             terminal_marks: Vec::new(),
             language: None,
@@ -218,6 +223,8 @@ impl Default for Settings {
             question_submit: QuestionSubmitKey::default(),
             pinch_zoom: false,
             spellcheck: true,
+            keep_service_running: true,
+            background_notice_shown: false,
             spellcheck_languages: Vec::new(),
             // The Review plugin's store starts wrapping (`gui-plugins/src/review/index.ts:46-48`).
             mobile_diff_wrap: true,
@@ -232,6 +239,7 @@ impl Default for Settings {
             background_activity: BackgroundActivity::default(),
             turn_diffs: false,
             wrap_code_blocks: false,
+            file_links: FileLinks::default(),
         }
     }
 }
@@ -239,14 +247,14 @@ impl Default for Settings {
 impl Settings {
     pub fn to_json(&self) -> Value {
         let mut v = self.to_json_base();
-        if let (Some(on), Some(m)) = (self.tab_groups, v.as_object_mut()) {
-            m.insert("tabGroups".into(), json!(on));
-        }
-        if let (Some(on), Some(m)) = (self.automations, v.as_object_mut()) {
-            m.insert("automations".into(), json!(on));
-        }
-        if let (Some(on), Some(m)) = (self.sidebar_sections, v.as_object_mut()) {
-            m.insert("sidebarSections".into(), json!(on));
+        if let Some(m) = v.as_object_mut() {
+            m.insert("keepServiceRunning".into(), json!(self.keep_service_running));
+            m.insert("backgroundNoticeShown".into(), json!(self.background_notice_shown));
+            if let Some(on) = self.tab_groups { m.insert("tabGroups".into(), json!(on)); }
+        if let Some(on) = self.question_composer { m.insert("questionComposer".into(), json!(on)); }
+            if let Some(on) = self.sidebar_sections { m.insert("sidebarSections".into(), json!(on)); }
+            if let Some(on) = self.smooth_timeline { m.insert("smoothTimelineV2".into(), json!(on)); }
+            if let Some(on) = self.new_code_mode_timeline { m.insert("newCodeModeTimeline".into(), json!(on)); }
         }
         v
     }
@@ -262,10 +270,8 @@ impl Settings {
         self.tab_groups.unwrap_or(false)
     }
 
-    /// Experimental › Automations (`general.automations`, opencode#66393): opt-in (`false` by default).
-    pub fn automations(&self) -> bool {
-        self.automations.unwrap_or(false)
-    }
+    /// Experimental › Smooth timeline (deliveries, text reveals, rolling counts): off unless turned on.
+
 
     fn to_json_base(&self) -> Value {
         json!({
@@ -287,8 +293,6 @@ impl Settings {
             "navigation": self.navigation.name(),
             "tabGrouping": self.tab_grouping.name(),
             "sharedSidePanel": self.shared_side_panel,
-            "newQuestionUI": self.new_question_ui,
-            "smoothTimeline": self.smooth_timeline,
             "terminal": { "optionAsMeta": self.terminal_option_meta, "marks": self.terminal_marks },
             "language": self.language,
             "workspaces": { "startIn": self.start_in.name(), "worktree": self.worktree.name(), "lastUsed": self.last_used },
@@ -309,6 +313,7 @@ impl Settings {
             "backgroundActivity": self.background_activity.name(),
             "showTurnDiffs": self.turn_diffs,
             "wrapCodeBlocks": self.wrap_code_blocks,
+            "fileLinks": self.file_links.name(),
         })
     }
 
@@ -348,11 +353,11 @@ impl Settings {
             navigation: Navigation::parse(v["navigation"].as_str().or_else(|| v["appearance"]["navigation"].as_str())),
             tab_grouping: TabGrouping::parse(v["tabGrouping"].as_str().or_else(|| v["appearance"]["tabGrouping"].as_str())),
             shared_side_panel: v["sharedSidePanel"].as_bool().unwrap_or(false),
-            new_question_ui: v["newQuestionUI"].as_bool().unwrap_or(false),
+            question_composer: v["questionComposer"].as_bool(),
             tab_groups: v["tabGroups"].as_bool(),
-            automations: v["automations"].as_bool(),
             sidebar_sections: v["sidebarSections"].as_bool(),
-            smooth_timeline: v["smoothTimeline"].as_bool().unwrap_or(false),
+            smooth_timeline: v["smoothTimelineV2"].as_bool(),
+            new_code_mode_timeline: v["newCodeModeTimeline"].as_bool(),
             terminal_option_meta: v["terminal"]["optionAsMeta"].as_bool().unwrap_or(false),
             terminal_marks: v["terminal"]["marks"]
                 .as_array()
@@ -384,6 +389,8 @@ impl Settings {
             question_submit: QuestionSubmitKey::parse(v["questionSubmitKey"].as_str()),
             pinch_zoom: v["pinchZoom"].as_bool().unwrap_or(d.pinch_zoom),
             spellcheck: v["spellcheck"].as_bool().unwrap_or(d.spellcheck),
+            keep_service_running: v["keepServiceRunning"].as_bool().unwrap_or(d.keep_service_running),
+            background_notice_shown: v["backgroundNoticeShown"].as_bool().unwrap_or(d.background_notice_shown),
             mobile_diff_wrap: v["mobileDiffWrap"].as_bool().unwrap_or(d.mobile_diff_wrap),
             mobile_titlebar: TitlebarPosition::parse(v["mobileTitlebarPosition"].as_str()),
             spellcheck_languages: v["spellcheckLanguages"]
@@ -403,6 +410,7 @@ impl Settings {
             background_activity: BackgroundActivity::parse(v["backgroundActivity"].as_str()),
             turn_diffs: v["showTurnDiffs"].as_bool().unwrap_or(false),
             wrap_code_blocks: v["wrapCodeBlocks"].as_bool().unwrap_or(false),
+            file_links: FileLinks::parse(v["fileLinks"].as_str()),
         }
     }
 
@@ -572,8 +580,10 @@ pub fn set_notify(host: &mut dyn SettingsHost, kind: NotifyKind, on: bool) {
     change_settings(host, |s| s.notify.set(kind, on));
 }
 
-pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme) {
+pub fn set_scheme(host: &mut dyn SettingsHost, scheme: Scheme, tx: &mut Tx) {
+    tx.instant();
     change_settings(host, |s| s.scheme = scheme);
+    tx.set_color_scheme(scheme.color_scheme());
 }
 
 pub fn set_terminal_placement(host: &mut dyn SettingsHost, placement: DockPlacement, tx: &mut Tx) {

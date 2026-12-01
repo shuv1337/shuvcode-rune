@@ -71,11 +71,6 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
     fn is_root_session(&self, session_id: &str) -> bool {
         self.root_session_id(session_id) == session_id
     }
-    /// Whether any direct child session of `session_id` is currently running.
-    fn has_running_child(&self, session_id: &str) -> bool {
-        let _ = session_id;
-        false
-    }
     /// Whether `session_id` (or its root) is muted and should not post notifications.
     fn is_session_silenced(&self, session_id: &str) -> bool {
         let _ = session_id;
@@ -113,6 +108,15 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
         let _ = session_id;
     }
 
+    /// Brings the posting window forward and focuses it after a click on the notification itself.
+    ///
+    /// `token` is the platform activation token supplied with the click (`Click::activation_token`,
+    /// such as an XDG activation token on Wayland or startup ID on X11), if any. Defaults to
+    /// `rune_notify::bring_to_front()`.
+    fn activate_window(&mut self, token: Option<&str>) {
+        let _ = token;
+        rune_notify::bring_to_front();
+    }
     /// Opens `session_id` on `server` after a notification click (closing Settings, switching
     /// servers if needed, and navigating to the session).
     fn open_session_from_notification(&mut self, server: &ServerKey, session_id: &str, tx: &mut Tx) {
@@ -126,13 +130,13 @@ pub trait NotificationsHost: opencode_kernel::AppEnv {
     fn mark_read(&mut self, session_id: &str) {
         let _ = session_id;
     }
-    /// Displays an in-app notification requested by a plugin (`Notifications:Notify`).
-    fn show_plugin_notification(&mut self, title: String, body: String, session_id: Option<&str>) {
-        let _ = (title, body, session_id);
-    }
     /// Dispatches a click on an OS notification created by a browser extension (`chrome.notifications`).
     fn on_extension_notification_clicked(&mut self, ext_id: &str, notif_id: &str) {
         let _ = (ext_id, notif_id);
+    }
+    /// Dispatches a click on an OS notification created by a Luau plugin (`Notifications:Notify`).
+    fn on_plugin_notification_clicked(&mut self, plugin_id: &str, callback_id: &str, tx: &mut Tx) {
+        let _ = (plugin_id, callback_id, tx);
     }
     /// Whether this window's browser engine runs extensions, so an extension toast's click can
     /// reach them when the window that posted it has gone.

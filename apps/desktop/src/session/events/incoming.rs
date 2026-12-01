@@ -33,16 +33,43 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
         changed |= match &*h {
             crate::events::Heard::Event(e) => {
                 if crate::motion_log::wanted() { s.diag.motion_events.note(&e.ty); }
-                // A session deleted while its tab is open: the tab says it's gone (`session_state`).
-                let gone = e.ty == "session.deleted" && e.data["sessionID"].as_str().is_some_and(|id| s.route == Route::here(id.to_owned()));
-                if e.ty == "session.deleted" && let Some(id) = e.data["sessionID"].as_str() {
-                    s.close_browser_tabs_for_session(id);
-                    crate::session_menu::unread::set(s, &crate::servers::runtime::current(), id, false);
-                    crate::session_menu::preferences::forget(s, &crate::servers::runtime::current(), id);
-                    crate::pickers::saved::forget(s, id);
+                // Snapshot pre-removal inbox order before `react_live` mutates `sessions`, then
+                // let Inbox layout open the successor on server-pushed `session.deleted` / `session.archived`
+                // (`packages/app/src/shell/tabs/tabs.tsx:739-810`, `opencode#66558`).
+                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") {
+                    s.record_inbox_shown();
                 }
-                if gone && let Some(id) = e.data["sessionID"].as_str() { crate::session_state::missing(s, id, tx); }
-                s.react_live(e) | gone
+                let open_deleted = (e.ty == "session.deleted")
+                    .then(|| {
+                        let Route::Session { id: open, server } = &*s.route else { return None };
+                        if *server != crate::servers::runtime::current() {
+                            return None;
+                        }
+                        let sid = e.data["sessionID"].as_str()?;
+                        (open == sid || e.done.deleted.iter().any(|d| d == open)).then(|| open.clone())
+                    })
+                    .flatten();
+                let gone = open_deleted.is_some();
+                let reacted = s.react_live(e, tx);
+                let mut moved = false;
+                if e.ty == "session.deleted" && let Some(id) = e.data["sessionID"].as_str() {
+                    let server = crate::servers::runtime::active(s).clone();
+                    if let Some(archive) = s.sidebar_inbox.archives.get_mut(&server) {
+                        archive.list.retain(|a| a.id != id && !e.done.deleted.iter().any(|d| d == &a.id));
+                    }
+                    s.close_browser_tabs_for_session(id);
+                    crate::session_menu::unread::set(s, &server, id, false);
+                    crate::session_menu::preferences::forget(s, &server, id);
+                    crate::pickers::saved::forget(s, id);
+                    moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
+                } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
+                    let server = crate::servers::runtime::active(s).clone();
+                    moved = s.on_server_inbox_removed(&server, id, &[], true, tx);
+                }
+                if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
+                    crate::session_state::missing(s, &open_id, tx);
+                }
+                reacted | gone | moved
             }
             crate::events::Heard::Message(m) => message(s, (**m).clone(), tx),
         };
@@ -64,14 +91,17 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let active_server = crate::servers::runtime::active(s).clone();
             s.sidebar_inbox.branches.reconnected(&active_server);
             reconnect::back(s);
+            crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             // Terminals that failed under the old connection attach again (`server.connected`).
             s.kernel.slots.get_mut(&crate::terminal::TERMINAL).connections += 1;
             s.pump_outbox();
             crate::session_viewed::connected(s);
             s.stream_back();
             s.check_sends();
+            s.reconnected_starts(tx);
             s.resync_view();
             crate::settings::pages::extensions::on_server_reconnected(s, &active_server);
+            crate::session::meta::flags::reset_server(s);
             #[cfg(not(target_arch = "wasm32"))]
             crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
             // A restarted server forgets its file watches (`server.connected` in Desktop), and a
@@ -82,26 +112,29 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
             reconnect::back(s);
+            let active_server = crate::servers::runtime::active(s).clone();
+            crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             crate::start_location::ask(s);
+            s.reconnected_starts(tx);
             crate::files::watch::connected(s);
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let active_server = crate::servers::runtime::active(s).clone();
-                crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
-            }
+            crate::surfaces::browser::rpc::on_sse_connected(s, &active_server);
         }
         Incoming::Status(e) => status_toast::from_server(s, e),
         Incoming::Failed(e) => failed(s, e, tx),
         Incoming::ActiveFailed(e) => reconnect::active_failed(s, &e, tx),
         Incoming::StreamDown(e) => {
+            let active_server = crate::servers::runtime::active(s).clone();
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let active_server = crate::servers::runtime::active(s).clone();
-                crate::surfaces::browser::rpc::on_sse_disconnected(s, &active_server);
-            }
+            crate::surfaces::browser::rpc::on_sse_disconnected(s, &active_server);
+            crate::plugin_host::bridge::servers::on_stream_down(s, &active_server, tx);
             reconnect::stream_down(s, e, tx);
         }
-        Incoming::Unanswered(e) => reconnect::unanswered(s, e, tx),
+        Incoming::Unanswered(e) => {
+            let active_server = crate::servers::runtime::active(s).clone();
+            crate::plugin_host::bridge::servers::on_stream_down(s, &active_server, tx);
+            reconnect::unanswered(s, e, tx);
+        }
         _ => {}
     }
     true
@@ -141,12 +174,21 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     }
     match m {
         Incoming::Sessions(list) => {
+            let promoted: Vec<SessionInfo> = if s.queue.starts.is_empty() {
+                Vec::new()
+            } else {
+                list.iter().filter(|i| s.queue.starts.has(&i.id)).cloned().collect()
+            };
             s.session_search.invalidate();
             s.sessions_listed(list);
             s.sort_projects();
             crate::rewind::read_sessions(s);
+            for info in promoted {
+                s.started(info, tx);
+            }
         }
         Incoming::Info(mut info) => {
+            let promoted = s.queue.starts.has(&info.id) && s.promote_start(&info.id, Some(info.clone()), tx);
             if rune::Tracked::untracked(&s.recent_page).would_record_info(&info) {
                 s.recent_page.record_info(&info);
             }
@@ -203,10 +245,13 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 || s.tab_layout() == crate::layout_state::TabLayout::Inbox
                 || s.kernel.slots.get(&crate::switcher::SWITCHER).is_open()
                 || matches!(&*s.route, crate::Route::Session { id, .. } if s.root_of(id) == root);
-            return recent_changed || visible_meta || tab_before != tab_after || (changed && shown_here);
+            return promoted || recent_changed || visible_meta || tab_before != tab_after || (changed && shown_here);
         }
         Incoming::Children { sessions, .. } => s.children_listed(sessions),
         Incoming::Messages { session, messages } => {
+            if s.queue.starts.has(&session) {
+                s.promote_start(&session, None, tx);
+            }
             s.tail_page(&session);
             s.judge_sends_by_page(&session, &messages);
             s.check_sends();
@@ -231,8 +276,13 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 session_view::jump::settle(s, tx);
             }
         }
-        Incoming::LookupMissing(_) => return false,
-        Incoming::Inbox { session, items } => s.inbox_listed(&session, &items),
+        Incoming::LookupMissing(id) => return s.start_lookup_missing(&id, tx),
+        Incoming::Inbox { session, items } => {
+            if s.queue.starts.has(&session) {
+                s.promote_start(&session, None, tx);
+            }
+            s.inbox_listed(&session, &items);
+        }
         Incoming::Worktrees { project, directories, managed } => s.worktrees_listed(project, directories, managed),
         Incoming::Branches { directory, search, result } => return s.branches_listed(&directory, &search, result.ok()),
         Incoming::InterruptAcknowledged { session, interrupted } => {
@@ -242,13 +292,14 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::WorktreeCreated { project } => s.worktree_updated(&project),
         Incoming::RequestReplied(id) => s.reply_answered(&id, Ok(())),
         Incoming::PromptAccepted { session, id } => {
-            let admitted = s.prompt_accepted(&session, &id) | s.admitted_send(&id);
+            let promoted = s.queue.starts.has(&session) && s.promote_start(&session, None, tx);
+            let admitted = promoted | s.prompt_accepted(&session, &id) | s.admitted_send(&id);
             s.pump_outbox();
             return admitted;
         }
         Incoming::Event { ty, data } => {
             if crate::motion_log::wanted() { s.diag.motion_events.note(&ty); }
-            return s.live_event(ty, data);
+            return s.live_event(ty, data, tx);
         }
         Incoming::Status(e) => status_toast::from_server(s, e),
         Incoming::Failed(e) => failed(s, e, tx),
@@ -265,6 +316,11 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::SendFailed { session, id, error } => {
             if s.unsent.journaled(&id) {
                 s.send_failed(&id, &error);
+                if s.queue.starts.has(&session) && s.unsent.state(&id) == Some(crate::send_failed::State::Failed) {
+                    s.start_failed(&session, &id, &error, tx);
+                }
+            } else if s.queue.starts.is_cancelled(&session) {
+                return false;
             } else if !s.start_failed(&session, &id, &error, tx) && !s.send_failed(&id, &error) {
                 status_toast::from_wire(s, error);
             }
@@ -296,7 +352,6 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // Only the stream sends this in the app (`windows::peer::heard`); a test's or the fuzz
         // link's inbox gets the same resync.
         Incoming::Reconnected => {
-            crate::session::meta::flags::reset_server(s);
             s.resync_shared();
             return message(s, Incoming::Reconnected, tx);
         }
@@ -318,6 +373,13 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 }
             }
             let reconciled: Vec<String> = merged.iter().cloned().collect();
+            if !s.queue.starts.is_empty() {
+                for id in &reconciled {
+                    if s.queue.starts.has(id) {
+                        s.promote_start(id, None, tx);
+                    }
+                }
+            }
             s.stops.reconcile(&reconciled);
             reconnect::active(s, &reconciled);
             // A stop the server hasn't confirmed yet stays stopped, whichever window pressed it.
@@ -331,9 +393,10 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.list_unlisted_worktrees();
         }
         Incoming::DefaultDirectory(directory) => crate::start_location::answered(s, directory),
-        Incoming::Flags { directory, flags } => crate::session::meta::flags::answered(s, directory, flags),
+        Incoming::Flags { directory, req, outcome } => crate::session::meta::flags::answered(s, req, directory, outcome, tx),
         Incoming::ProjectOpened { location, projects, session } => {
             s.apply_project_opened(location, projects, session, tx);
+            s.list_unlisted_worktrees();
         }
         Incoming::Settled { ticket, result } => settled(s, ticket, result, tx),
         #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +408,9 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.started(info, tx);
         }
         Incoming::Created(info) => {
+            if s.handle_cancelled_created(info.clone()) {
+                return true;
+            }
             let id = info.id.clone();
             // A command sent from a draft started it: the draft's tab becomes its tab.
             if let Some(draft) = s.promote_draft(&id, &info.directory) {
@@ -360,6 +426,29 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
     }
     true
+}
+
+impl App {
+    /// Removes `sid` and any descendant subagents from the server's shared session data when
+    /// `session.deleted` arrives over SSE. Returns `(removed_any, deleted_ids)` where
+    /// `deleted_ids` always begins with `sid` plus any descendants found in `self.sessions`.
+    pub(super) fn apply_deleted(&mut self, sid: &str) -> (bool, Vec<String>) {
+        let mut gone = vec![sid.to_owned()];
+        let mut at = 0;
+        while at < gone.len() {
+            let parent = gone[at].clone();
+            gone.extend(self.sessions.iter().filter(|s| s.parent.as_deref() == Some(parent.as_str())).map(|s| s.id.clone()));
+            at += 1;
+        }
+        let before = self.sessions.len();
+        self.sessions.retain(|s| !gone.contains(&s.id));
+        let mut removed = self.sessions.len() != before;
+        for id in &gone {
+            removed |= self.running.remove(id);
+            removed |= self.inboxes.remove(id).is_some();
+        }
+        (removed, gone)
+    }
 }
 
 /// Applies one successful `/permission` (`is_form = false`) or `/form` (`is_form = true`) snapshot
@@ -382,13 +471,18 @@ fn apply_pending_kind(s: &mut App, session: &str, epoch: u64, is_form: bool, ite
         .map(|(_, id)| id.clone())
         .collect();
     let mut changed = false;
-    let drop_pending = s.pending.iter().any(|p| {
-        p.session() == session
-            && matches_kind(p)
-            && !items.iter().any(|i| i.id() == p.id())
-            && !s.request_reads.arrived_after(p.id(), epoch)
-    });
-    if drop_pending {
+    let mut dropped: Vec<String> = s
+        .pending
+        .iter()
+        .filter(|p| {
+            p.session() == session
+                && matches_kind(p)
+                && !items.iter().any(|i| i.id() == p.id())
+                && !s.request_reads.arrived_after(p.id(), epoch)
+        })
+        .map(|p| p.id().to_owned())
+        .collect();
+    if !dropped.is_empty() {
         let reads = &s.request_reads;
         s.pending.retain(|p| {
             p.session() != session
@@ -400,10 +494,18 @@ fn apply_pending_kind(s: &mut App, session: &str, epoch: u64, is_form: bool, ite
     }
     if !to_drop.is_empty() {
         s.requests.retain(|(sid, id)| sid != session || !to_drop.iter().any(|d| d == id));
-        for id in &to_drop {
-            s.request_reads.forget_sse(id);
+        for id in to_drop {
+            if !dropped.iter().any(|d| d == &id) {
+                dropped.push(id);
+            }
         }
         changed = true;
+    }
+    for id in &dropped {
+        s.request_reads.forget_sse(id);
+        s.kernel.slots.get_mut(&crate::question::QUESTION).forget(id);
+        s.kernel.slots.get_mut(&crate::permission::PERMISSION_SENT).0.remove(id);
+        crate::notifications::answered(s, id);
     }
     for p in items {
         changed |= s.add_pending(p);

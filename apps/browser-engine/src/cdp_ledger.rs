@@ -422,10 +422,14 @@ pub enum CdpPending {
     CookieCount(u64),
     ClearSite { request_id: u64, origin: String },
     /// The person's Copy image (`menu_extras.rs`): the image's bytes, an isolated world in its
-    /// frame, then the PNG re-encode. Nothing of it reaches an agent.
-    CopyImageContent { frame_id: String },
-    CopyImageWorld { b64: String },
-    CopyImageEncode,
+    /// frame, then the PNG re-encode (falling back to the frame's DOM `<img>` under CSP
+    /// `sandbox` and CEF's `download_image`). Nothing of it reaches an agent.
+    CopyImageContent { frame_id: String, url: String },
+    CopyImageWorld { source: crate::menu_extras::CopyImageSource },
+    CopyImageEncode { url: String },
+    /// Host-bridged text Copy/Cut (`menu_extras.rs`): isolated world then DOM selection read.
+    CopySelectionWorld { cut: bool, session_id: Option<String> },
+    CopySelectionRead { cut: bool },
 }
 
 pub struct PendingClear {
@@ -546,12 +550,25 @@ wrap_dev_tools_message_observer! {
                 }
                 return;
             }
-            if let CdpPending::CopyImageContent { .. } | CdpPending::CopyImageWorld { .. } | CdpPending::CopyImageEncode = pending {
-                // A reply larger than any image the engine sends on is dropped before it is parsed.
-                let fits = result.is_some_and(|b| b.len() <= crate::menu_extras::MAX_COPIED_IMAGE_B64 + 65_536);
+            if let CdpPending::CopyImageContent { .. }
+                | CdpPending::CopyImageWorld { .. }
+                | CdpPending::CopyImageEncode { .. } = pending
+            {
+                // A reply larger than any image the engine sends on is rejected before it is parsed.
+                let fits = result.is_none_or(|b| b.len() <= crate::menu_extras::MAX_COPIED_IMAGE_B64 + 65_536);
+                let val = if fits {
+                    result.and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                } else {
+                    None
+                };
+                self.copy_image_step(browser.as_deref(), pending, success != 0, fits, val.as_ref());
+                return;
+            }
+            if let CdpPending::CopySelectionWorld { .. } | CdpPending::CopySelectionRead { .. } = pending {
+                let fits = result.is_some_and(|b| b.len() <= crate::menu_extras::MAX_COPIED_TEXT_BYTES + 65_536);
                 if success != 0 && fits {
                     let val = result.and_then(|b| serde_json::from_slice::<Value>(b).ok()).unwrap_or(Value::Null);
-                    self.copy_image_step(browser.as_deref(), pending, &val);
+                    self.copy_selection_step(browser.as_deref(), pending, &val);
                 }
                 return;
             }
@@ -595,7 +612,9 @@ wrap_dev_tools_message_observer! {
                 | CdpPending::InputGuard
                 | CdpPending::CopyImageContent { .. }
                 | CdpPending::CopyImageWorld { .. }
-                | CdpPending::CopyImageEncode => unreachable!(),
+                | CdpPending::CopyImageEncode { .. }
+                | CdpPending::CopySelectionWorld { .. }
+                | CdpPending::CopySelectionRead { .. } => unreachable!(),
                 CdpPending::CookieCount(req_id) => {
                     let count = val.get("cookies").and_then(Value::as_array).map_or(0, Vec::len);
                     let _ = self.out_tx.send(EngineMsg::CdpResponse {
@@ -772,6 +791,12 @@ wrap_dev_tools_message_observer! {
                     }
                     return 1;
                 }
+                if let Some(step @ (CdpPending::CopySelectionWorld { .. } | CdpPending::CopySelectionRead { .. })) = pending {
+                    if ok && raw.len() <= crate::menu_extras::MAX_COPIED_TEXT_BYTES + 65_536 {
+                        self.copy_selection_step(browser.as_deref(), step, &payload);
+                    }
+                    return 1;
+                }
                 let Some(CdpPending::Raw { request_id, max_bytes, typed, reach, .. }) = pending else {
                     return 0;
                 };
@@ -849,11 +874,28 @@ wrap_dev_tools_message_observer! {
                 &self.out_tx,
             );
             obs.send.extend(pk_send);
-            let (mg_consumed, mg_ask) = self.media_gate.observe_event(&method, &params, session_id.as_deref());
-            if let Some(ask) = mg_ask {
-                if let Some(deny) = self.hold_media_ask(browser.as_deref(), ask) {
-                    obs.send.push(deny);
+            let mg = self.media_gate.observe_event(&method, &params, session_id.as_deref());
+            let mg_consumed = mg.consumed;
+            if let Some(audible) = mg.snap_audible_changed {
+                let mut s = self.snap.lock().unwrap();
+                if s.audible != audible {
+                    s.audible = audible;
+                    let _ = self.out_tx.send(EngineMsg::TabUpdate { tab: s.clone() });
                 }
+            }
+            if let Some(audible) = mg.playback_audible_changed {
+                let _ = self.events.send(crate::Event::TabMeta {
+                    tab_id: self.tab_id,
+                    url: None,
+                    title: None,
+                    loading: None,
+                    audible: Some(audible),
+                });
+            }
+            if let Some(ask) = mg.ask
+                && let Some(deny) = self.hold_media_ask(browser.as_deref(), ask)
+            {
+                obs.send.push(deny);
             }
             let (ng_consumed, ng_effect) = self.notification_gate.observe_event(&method, &params, session_id.as_deref());
             match ng_effect {
@@ -1047,29 +1089,134 @@ impl TabCdpObserver {
             .tab_blocked_url(browser, self.isolated, self.is_preview, &self.snap, &self.prompts)
     }
 
-    /// The next step of the person's Copy image, from the last step's reply (`menu_extras.rs`).
-    /// Each step's message waits in the ledger's outbox, like every observer-made message.
-    fn copy_image_step(&self, browser: Option<&Browser>, step: CdpPending, reply: &Value) {
+    /// Advances the person's Copy image pipeline (`menu_extras.rs`): resource bytes -> isolated
+    /// world -> PNG re-encode, with isolated-world DOM `<img>` fallback (for CSP `sandbox`
+    /// documents such as GitHub attachments) and `BrowserHost::download_image` fallback. Any
+    /// terminal failure logs a privacy-safe diagnostic and emits `EngineMsg::CopyImageFailed`.
+    fn copy_image_step(
+        &self,
+        browser: Option<&Browser>,
+        step: CdpPending,
+        ok: bool,
+        fits: bool,
+        reply: Option<&Value>,
+    ) {
+        use crate::menu_extras::{
+            CopyImageSource, EncodeOutcome, ResourceContent, encode_dom_image_request,
+            encode_request, parse_encode_outcome, report_copy_image_failure, resource_content,
+            start_download_image_fallback, world_request,
+        };
         let next_id = || self.next_cdp_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let next = match step {
-            CdpPending::CopyImageContent { frame_id } => crate::menu_extras::resource_base64(reply).map(|b64| {
-                let id = next_id();
-                (id, CdpPending::CopyImageWorld { b64 }, crate::menu_extras::world_request(id, &frame_id))
-            }),
-            CdpPending::CopyImageWorld { b64 } => {
-                let id = next_id();
-                crate::menu_extras::encode_request(id, reply, &b64).map(|msg| (id, CdpPending::CopyImageEncode, msg))
-            }
-            _ => {
-                if let Some(png_b64) = crate::menu_extras::png_result(reply) {
-                    let _ = self.out_tx.send(EngineMsg::CopiedImage { tab_id: self.tab_id, png_b64 });
-                }
-                None
+        let try_download = |url: &str, stage: &str, reason: &str| {
+            let started = !self.is_preview
+                && browser
+                    .and_then(cef::ImplBrowser::host)
+                    .is_some_and(|host| start_download_image_fallback(self.tab_id, &host, url, &self.out_tx));
+            if !started {
+                report_copy_image_failure(self.tab_id, url, stage, reason, &self.out_tx);
             }
         };
-        if let Some((id, pending, msg)) = next {
+        let send_next = |id: i32, pending: CdpPending, msg: String| {
             self.id_map.lock().unwrap().insert(id, pending);
             self.send_all(browser, vec![msg]);
+        };
+        match step {
+            CdpPending::CopyImageContent { frame_id, url } => {
+                if !fits {
+                    report_copy_image_failure(self.tab_id, &url, "resource", "too_large", &self.out_tx);
+                    return;
+                }
+                let source = if ok && let Some(val) = reply {
+                    match resource_content(val) {
+                        ResourceContent::Bytes(b64) => CopyImageSource::Bytes { b64, url },
+                        ResourceContent::TooLarge => {
+                            report_copy_image_failure(self.tab_id, &url, "resource", "too_large", &self.out_tx);
+                            return;
+                        }
+                        ResourceContent::Missing => CopyImageSource::Dom { url },
+                    }
+                } else {
+                    // `Page.getResourceContent` fails with "No resource with given URL found" on
+                    // CSP-sandboxed top-level images (e.g. GitHub attachments); fall back to
+                    // drawing the frame's own `<img>` in an isolated world (#1805).
+                    CopyImageSource::Dom { url }
+                };
+                let id = next_id();
+                send_next(id, CdpPending::CopyImageWorld { source }, world_request(id, &frame_id));
+            }
+            CdpPending::CopyImageWorld { source } => {
+                if !fits {
+                    report_copy_image_failure(self.tab_id, source.url(), "isolated_world", "too_large", &self.out_tx);
+                    return;
+                }
+                let id = next_id();
+                let encoded = if ok && let Some(val) = reply {
+                    match &source {
+                        CopyImageSource::Bytes { b64, .. } => encode_request(id, val, b64),
+                        CopyImageSource::Dom { url } => encode_dom_image_request(id, val, url),
+                    }
+                } else {
+                    None
+                };
+                let url = source.url().to_owned();
+                if let Some(msg) = encoded {
+                    send_next(id, CdpPending::CopyImageEncode { url }, msg);
+                } else {
+                    try_download(&url, "isolated_world", "world_failed");
+                }
+            }
+            CdpPending::CopyImageEncode { url } => {
+                if !fits {
+                    report_copy_image_failure(self.tab_id, &url, "encode", "too_large", &self.out_tx);
+                    return;
+                }
+                let outcome = if ok && let Some(val) = reply {
+                    parse_encode_outcome(val)
+                } else {
+                    EncodeOutcome::Retryable("eval_failed")
+                };
+                match outcome {
+                    EncodeOutcome::Png(png_b64) => {
+                        let _ = self.out_tx.send(EngineMsg::CopiedImage { tab_id: self.tab_id, png_b64 });
+                    }
+                    EncodeOutcome::TooLarge => {
+                        report_copy_image_failure(self.tab_id, &url, "encode", "too_large", &self.out_tx);
+                    }
+                    EncodeOutcome::Retryable(reason) => {
+                        try_download(&url, "encode", reason);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Advances host-bridged text Copy/Cut (`menu_extras.rs`) without touching CEF's OS clipboard.
+    fn copy_selection_step(&self, browser: Option<&Browser>, step: CdpPending, reply: &Value) {
+        match step {
+            CdpPending::CopySelectionWorld { cut, session_id } => {
+                let id = self.next_cdp_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(msg) = crate::menu_extras::copy_selection_eval_request(id, reply, session_id.as_deref()) {
+                    self.id_map.lock().unwrap().insert(id, CdpPending::CopySelectionRead { cut });
+                    self.send_all(browser, vec![msg]);
+                }
+            }
+            CdpPending::CopySelectionRead { cut } => {
+                if let Some((text, can_cut)) = crate::menu_extras::copy_selection_result(reply)
+                    && !text.is_empty()
+                    && (!cut || can_cut)
+                {
+                    let _ = self.out_tx.send(EngineMsg::CopiedText { tab_id: self.tab_id, text });
+                    if cut
+                        && let Some(frame) = browser.and_then(|b| {
+                            cef::ImplBrowser::focused_frame(b).or_else(|| cef::ImplBrowser::main_frame(b))
+                        })
+                    {
+                        cef::ImplFrame::del(&frame);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

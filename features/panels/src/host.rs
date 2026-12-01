@@ -123,6 +123,10 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     fn plugin_surfaces_version(&self) -> u64 {
         0
     }
+    /// Scoped version of rich plugin tooltips active inside panels or panel slots.
+    fn plugin_tooltip_version(&self) -> u64 {
+        0
+    }
     /// Stamp of host inputs that can affect stored-tab rekeying or transient tab pruning
     /// (active session, plugin surfaces, side state, native panels, sessions, projects, debug).
     fn panel_tabs_stamp(&self) -> u64 {
@@ -150,6 +154,19 @@ pub trait PanelsHost: opencode_kernel::AppEnv {
     /// Lists the `+` / `"New tab"` launcher entries offered by `ctx.plugin`.
     fn panel_launchers(&self, ctx: &PanelSessionCtx<'_>) -> Vec<PanelLauncherDesc> {
         let _ = ctx;
+        Vec::new()
+    }
+    /// Renders plugin slots on the side panel's New tab view (`session.panel.new`, `session.panel.new.list`).
+    fn panel_new_tab_slots(
+        &self,
+        p: &Pal,
+        slot: &str,
+        session_id: &str,
+        pane: SessionPane,
+        width: f32,
+        focus_token: Option<u64>,
+    ) -> Vec<El> {
+        let _ = (p, slot, session_id, pane, width, focus_token);
         Vec::new()
     }
     /// Runs launcher entry `id` of `plugin` in `pane`.

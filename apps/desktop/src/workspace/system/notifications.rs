@@ -1,15 +1,17 @@
 //! Desktop host adapter for `opencode-feature-notifications` (`features/notifications`).
 //!
 //! `rune-notify` is a no-op (`available() == false`) on `wasm32` (it uses Notification Center on
-//! macOS and Windows toasts on Windows, not the browser Notifications API), so the feature crate
-//! and `rune-notify` are omitted on `wasm32`.
+//! macOS, Windows toasts on Windows, and D-Bus notifications on Linux, not the browser
+//! Notifications API), so the feature crate and `rune-notify` are omitted on `wasm32`.
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub use opencode_feature_notifications::{
     Ask, CAP, Choice, Coordinator, Kind, Kinds, Note, NotificationReply, NotificationsHost,
-    Notifier, Outcome, Sink, actions, answered, clear_all_extensions, clear_extension, extension_notifications_allowed,
-    host, notify_event, notify_plugin, on_action, poll, post_extension, quitting, seen, take_extension_evicted,
+    Notifier, Outcome, PLUGIN_CAP, PluginNotice, Sink, actions, answered, claim_plugin_notice,
+    clear_all_extensions, clear_extension, clear_plugin_notifications, extension_notifications_allowed,
+    host, notify_event, on_action, poll, post_extension, post_plugin_os, quitting,
+    seen, take_extension_evicted,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,6 +71,10 @@ impl NotificationsHost for App {
         }
     }
 
+    fn is_window_focused(&self) -> bool {
+        crate::windows::app_focused(self)
+    }
+
     fn window_id(&self) -> &str {
         &self.window.id
     }
@@ -97,12 +103,6 @@ impl NotificationsHost for App {
         self.session(session_id).is_none_or(|s| s.parent.is_none())
     }
 
-    fn has_running_child(&self, session_id: &str) -> bool {
-        self.running
-            .iter()
-            .any(|c| c != session_id && self.session(c).and_then(|s| s.parent.as_deref()) == Some(session_id))
-    }
-
     fn is_session_silenced(&self, session_id: &str) -> bool {
         crate::session_menu::preferences::silenced(self, crate::servers::runtime::active(self), session_id)
     }
@@ -113,18 +113,18 @@ impl NotificationsHost for App {
 
     fn is_tab_open(&self, session_id: &str) -> bool {
         let server = crate::servers::runtime::active(self);
-        self.tabs.iter().any(|t| t.id == session_id && t.server == *server)
+        self.tabs.iter().any(|t| !t.is_draft() && t.id == session_id && t.server == *server)
     }
 
     fn tab_title(&self, session_id: &str) -> Option<String> {
         let server = crate::servers::runtime::active(self);
-        let tab = self.tabs.iter().find(|t| t.id == session_id && t.server == *server)?;
+        let tab = self.tabs.iter().find(|t| !t.is_draft() && t.id == session_id && t.server == *server)?;
         let title = self.session(session_id).map_or(tab.title.as_str(), |s| s.title.as_str());
         Some(title.to_owned())
     }
 
     fn has_tab_for_root(&self, root_session_id: &str) -> bool {
-        self.tabs.iter().any(|t| t.id == root_session_id)
+        self.tabs.iter().any(|t| !t.is_draft() && t.id == root_session_id)
     }
 
     fn has_pending_request(&self, request_id: &str) -> bool {
@@ -135,7 +135,29 @@ impl NotificationsHost for App {
         App::read_requests(self, session_id);
     }
 
+    fn activate_window(&mut self, token: Option<&str>) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(handle) = crate::windows::handle(&self.window.id) {
+                match token.filter(|t| !t.is_empty()) {
+                    Some(token) => handle.activate(token),
+                    None => handle.focus(),
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = token;
+            rune_notify::bring_to_front();
+        }
+    }
+
     fn open_session_from_notification(&mut self, server: &ServerKey, session_id: &str, tx: &mut Tx) {
+        let known = *server == ServerKey::sidecar()
+            || crate::servers::runtime::listed().iter().any(|s| s.key == *server);
+        if !known || crate::servers::runtime::signed_out(server) {
+            return;
+        }
         self.close_settings();
         crate::servers::runtime::switch(self, server);
         self.open(session_id, tx);
@@ -150,10 +172,6 @@ impl NotificationsHost for App {
         }
     }
 
-    fn show_plugin_notification(&mut self, title: String, body: String, _session_id: Option<&str>) {
-        crate::status_toast::say(self, title, body);
-    }
-
     fn on_extension_notification_clicked(&mut self, ext_id: &str, notif_id: &str) {
         self.workspace_panes.browser.host.send_extension_notification_event(
             ext_id.to_owned(),
@@ -161,6 +179,10 @@ impl NotificationsHost for App {
             true,
             true,
         );
+    }
+
+    fn on_plugin_notification_clicked(&mut self, plugin_id: &str, callback_id: &str, tx: &mut Tx) {
+        crate::plugin_host::services::notifications::on_clicked(self, plugin_id, callback_id, tx);
     }
 
     fn takes_extension_clicks(&self) -> bool {
@@ -172,7 +194,7 @@ impl NotificationsHost for App {
 /// Posts the notification event `e` calls for, if any (from `App::react`).
 pub fn event(app: &mut App, e: &crate::events::StreamEvent, sid: &str) {
     #[cfg(not(target_arch = "wasm32"))]
-    notify_event(app, &e.ty, &e.data, sid, &mut |want| crate::events::StreamEvent::take(&e.notice, want));
+    notify_event(app, &e.ty, &e.data, sid, e.done.running_child, &mut |want| crate::events::StreamEvent::take(&e.notice, want));
     #[cfg(target_arch = "wasm32")]
     let _ = (app, e, sid);
 }

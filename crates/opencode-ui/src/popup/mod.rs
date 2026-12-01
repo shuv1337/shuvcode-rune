@@ -112,6 +112,25 @@ pub trait PopupHost: Sized {
         let scale = crate::scroller::device_scale();
         scale.floor().max(1.0) / scale
     }
+
+    /// Whether a Rune modal surface (such as a dialog or media lightbox) is currently mounted
+    /// beneath the drawn popup layer.
+    ///
+    /// When `true`, [`view`] wraps the drawn popup's scrim, point anchor, and menu surfaces in a
+    /// raised modal scope so Rune's active-modal input filter allows hover, clicks, and outside
+    /// dismissal to reach the popup instead of being blocked by the modal underneath. When
+    /// `false`, the popup stays non-modal so context menus keep `hover_passes_below` and
+    /// `press_focuses_below` on background chrome and `MenuButton` drag-to-pick gestures stay
+    /// intact.
+    fn over_modal(&self) -> bool {
+        false
+    }
+
+    /// Custom rows appended beneath a drawn root menu's items (for example plugin
+    /// `session.message.menu` slots). Returns empty by default.
+    fn menu_footer(&self, _p: &Pal, _menu: &Menu) -> Vec<El> {
+        Vec::new()
+    }
 }
 
 pub(super) type Pick<S> = Box<dyn FnOnce(&mut S, Option<&str>, &mut Tx)>;
@@ -252,6 +271,11 @@ impl<S> Popup<S> {
 
     pub fn is_open(&self) -> bool {
         self.shown.is_some()
+    }
+
+    /// The opaque tag attached to the currently open menu (`Menu::tag`), if any.
+    pub fn tag_str(&self) -> Option<&str> {
+        self.shown.as_ref().and_then(|s| s.menu.tag_str())
     }
 
     /// A menu showing now holds the keyboard (Kobalte's focus their items, outside every pane).

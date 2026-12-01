@@ -77,10 +77,13 @@ pub(super) fn open_card(s: &mut App, tx: &mut Tx) {
     } else {
         s.ensure_session_review(&info.id);
     }
-    s.list_worktrees(&info.project);
+    let resolved = s.project_for_session_in(&info, &session_dir).cloned();
+    if let Some(proj) = resolved.as_ref().filter(|p| p.id != "global") {
+        s.list_worktrees(&proj.id);
+    }
     show(s, &info, tx);
     let server = crate::servers::runtime::active(s).clone();
-    let root = s.project(&info.project).or_else(|| s.project_at(&session_dir)).map(|p| p.directory.clone());
+    let root = resolved.map(|p| p.directory);
     for dir in std::iter::once(session_dir).chain(root) {
         let key = branch_key(&server, &dir);
         if s.location.branches.contains_key(&key) {
@@ -115,11 +118,11 @@ fn show(s: &mut App, info: &opencode_kit::model::SessionInfo, tx: &mut Tx) {
     let server = crate::servers::runtime::active(s);
     let dir = s.queue.starts.directory(&info.id).unwrap_or(&info.directory).to_owned();
     let dir_key = branch_key(server, &dir);
-    let project = s.project(&info.project).or_else(|| s.project_at(&dir)).cloned();
+    let project = s.project_for_session_in(info, &dir).cloned();
     let name = project.as_ref().map_or_else(|| crate::view::project_or_dir(None, &dir), |p| p.name.clone());
     let sid = info.id.clone();
     let git = project.as_ref().is_some_and(|p| opencode_kit::model::project_git(&p.id)) || s.location.branches.get(&dir_key).is_some_and(Option::is_some);
-    let worktree = super::location::worktree_name(project.as_ref(), &dir);
+    let worktree = super::location::worktree_name(s, project.as_ref(), &dir);
     let child = info.parent.is_some();
 
     let mut menu = Menu::new(name.clone()).width(320.0).card();

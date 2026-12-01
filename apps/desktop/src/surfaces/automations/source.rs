@@ -17,6 +17,35 @@ use super::{AUTOMATIONS, DeleteModal};
 const OPEN_INTERVAL_SECS: f64 = 5.0;
 const BG_INTERVAL_SECS: f64 = 30.0;
 
+/// Explicit timer-arming state machine for automations polling so each due deadline is
+/// scheduled once instead of pushing a fresh relative `wake_after` on every poll (which creates a
+/// self-sustaining idle wake echo chamber).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PollWake {
+    #[default]
+    Idle,
+    Armed { due: f64 },
+}
+
+enum WakeEvent {
+    Sync { now: f64, want_due: Option<f64> },
+}
+
+fn step_wake(state: &mut PollWake, event: WakeEvent) -> Option<f64> {
+    let WakeEvent::Sync { now, want_due } = event;
+    match (*state, want_due) {
+        (_, None) => {
+            *state = PollWake::Idle;
+            None
+        }
+        (PollWake::Armed { due: prev }, Some(due)) if prev > now + 1e-6 && prev <= due + 1e-6 => None,
+        (_, Some(due)) => {
+            *state = PollWake::Armed { due };
+            Some(due)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     Pause,
@@ -43,7 +72,6 @@ pub enum CmdOffer {
 
 #[derive(Clone, Debug, Default)]
 pub struct ServerState {
-    pub label: String,
     pub server: Option<Server>,
     pub phase: FetchPhase,
     pub rows: Vec<AutomationInfo>,
@@ -67,9 +95,10 @@ pub enum BgResult {
 pub struct Entry {
     pub key: String,
     pub server: ServerKey,
-    pub server_label: String,
     pub project_name: String,
+    /// The creating session's title, when the app knows it.
     pub creator: Option<String>,
+    /// The prompted session's title, when the app knows it.
     pub recipient: Option<String>,
     pub trigger: String,
     pub row: AutomationInfo,
@@ -77,6 +106,21 @@ pub struct Entry {
 
 pub fn entry_key(server: &ServerKey, id: &str) -> String {
     format!("{}\0{id}", server.as_str())
+}
+
+/// The title of session `id` on `server`, when the app knows it: from the server the window works
+/// against, or from an open tab.
+pub fn session_title(s: &App, server: &ServerKey, id: &str) -> Option<String> {
+    if server == crate::servers::runtime::active(s)
+        && let Some(info) = s.session(id)
+        && !info.title.trim().is_empty()
+    {
+        return Some(info.title.clone());
+    }
+    s.tabs
+        .iter()
+        .find(|t| !t.is_draft() && t.server == *server && t.id == id && !t.title.trim().is_empty())
+        .map(|t| t.title.clone())
 }
 
 pub fn entries(s: &App) -> Vec<Entry> {
@@ -94,42 +138,22 @@ pub fn entries(s: &App) -> Vec<Entry> {
             } else {
                 None
             }
+            // An unknown project's ID is a hash; its folder name reads better
+            // (packages/app/src/automations/model.ts:projectName).
             .unwrap_or_else(|| {
-                if row.project_id.is_empty() || row.project_id == "global" {
-                    row.directory
-                        .rsplit(['/', '\\'])
-                        .find(|seg| !seg.is_empty())
-                        .unwrap_or(&row.directory)
-                        .to_owned()
-                } else {
-                    row.project_id.clone()
-                }
+                row.directory
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.is_empty())
+                    .map_or_else(|| row.directory.clone(), str::to_owned)
             });
-            let session_name = |sid: &str| -> String {
-                if on_active
-                    && let Some(info) = s.session(sid)
-                    && !info.title.trim().is_empty()
-                {
-                    return info.title.clone();
-                }
-                if let Some(tab) = s.tabs.iter().find(|t| !t.is_draft() && t.server == *srv_key && t.id == sid)
-                    && !tab.title.trim().is_empty()
-                {
-                    return tab.title.clone();
-                }
-                sid.to_owned()
-            };
-            let creator = row.session_id.as_deref().map(session_name);
+            let creator = row.session_id.as_deref().and_then(|id| session_title(s, srv_key, id));
             let recipient = match &row.action {
-                AutomationAction::Prompt { to: opencode_kit::model::AutomationTarget::Session(sid), .. } => {
-                    Some(session_name(sid))
-                }
+                AutomationAction::Prompt { to: opencode_kit::model::AutomationTarget::Session(id), .. } => session_title(s, srv_key, id),
                 _ => None,
             };
             out.push(Entry {
                 key: entry_key(srv_key, &row.id),
                 server: srv_key.clone(),
-                server_label: srv.label.clone(),
                 project_name,
                 creator,
                 recipient,
@@ -163,7 +187,8 @@ pub fn filtered_entries(s: &App, all: &[Entry]) -> Vec<Entry> {
             push(&e.row.directory);
             if let Some(c) = &e.creator { push(c); }
             if let Some(r) = &e.recipient { push(r); }
-            push(&e.server_label);
+            if let Some(id) = &e.row.session_id { push(id); }
+            if let AutomationAction::Prompt { to: opencode_kit::model::AutomationTarget::Session(id), .. } = &e.row.action { push(id); }
             if let opencode_kit::model::AutomationTrigger::Event { server, .. } = &e.row.trigger {
                 push(server);
             }
@@ -182,10 +207,6 @@ pub fn selected_entry(s: &App, filtered: &[Entry]) -> Option<Entry> {
     let sel = s.kernel.slots.get(&AUTOMATIONS).selected.as_deref();
     sel.and_then(|k| filtered.iter().find(|e| e.key == k).cloned())
         .or_else(|| filtered.first().cloned())
-}
-
-pub fn multi_server(s: &App) -> bool {
-    s.kernel.slots.get(&AUTOMATIONS).servers.len() > 1
 }
 
 pub fn multi_project(all: &[Entry]) -> bool {
@@ -293,33 +314,50 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         st.results.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     };
     for msg in landed {
-        changed = true;
         match msg {
             BgResult::List { server, res } => {
                 let st = s.kernel.slots.get_mut(&AUTOMATIONS);
                 if let Some(srv) = st.servers.get_mut(&server) {
                     match res {
                         Ok(AutomationEndpoint::Supported(rows)) => {
+                            let rows_changed = srv.rows != rows || !matches!(srv.phase, FetchPhase::Loaded { .. });
                             srv.rows = rows;
                             srv.phase = FetchPhase::Loaded { last_at: now };
+                            changed |= rows_changed;
                         }
                         Ok(AutomationEndpoint::Unsupported) => {
+                            let was_changed = !srv.rows.is_empty() || !matches!(srv.phase, FetchPhase::Unsupported);
                             srv.rows.clear();
                             srv.phase = FetchPhase::Unsupported;
+                            changed |= was_changed;
                         }
                         Err(_) => {
+                            let was_changed = !matches!(srv.phase, FetchPhase::Failed { .. });
                             srv.phase = FetchPhase::Failed { last_at: now };
+                            changed |= was_changed;
                         }
                     }
                 }
             }
             BgResult::Command { server, directory, offered } => {
-                let st = s.kernel.slots.get_mut(&AUTOMATIONS);
-                if let Some(srv) = st.servers.get_mut(&server) {
-                    srv.commands.insert(directory, if offered { CmdOffer::Offered } else { CmdOffer::Absent });
+                let next = if offered { CmdOffer::Offered } else { CmdOffer::Absent };
+                let prev = s
+                    .kernel
+                    .slots
+                    .untracked(&AUTOMATIONS)
+                    .servers
+                    .get(&server)
+                    .and_then(|srv| srv.commands.get(&directory).copied());
+                if prev != Some(next) {
+                    let st = s.kernel.slots.get_mut(&AUTOMATIONS);
+                    if let Some(srv) = st.servers.get_mut(&server) {
+                        srv.commands.insert(directory, next);
+                        changed = true;
+                    }
                 }
             }
             BgResult::Mutated { server, id, op, res } => {
+                changed = true;
                 {
                     let st = s.kernel.slots.get_mut(&AUTOMATIONS);
                     st.mutate = MutatePhase::Idle;
@@ -355,40 +393,44 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    let all = entries(s);
-    let filtered = filtered_entries(s, &all);
-    let want_sel = selected_entry(s, &filtered).map(|e| e.key);
-    if s.kernel.slots.untracked(&AUTOMATIONS).selected != want_sel {
-        s.kernel.slots.get_mut(&AUTOMATIONS).selected = want_sel;
+    let open = *s.route == Route::Automations && !s.settings_open();
+    let (any_rows, has_sel, fixture_mode) = {
+        let st = s.kernel.slots.untracked(&AUTOMATIONS);
+        (st.servers.values().any(|srv| !srv.rows.is_empty()), st.selected.is_some(), st.fixture_mode)
+    };
+    if any_rows && (open || changed || has_sel) {
+        let all = entries(s);
+        let filtered = filtered_entries(s, &all);
+        let want_sel = selected_entry(s, &filtered).map(|e| e.key);
+        if s.kernel.slots.untracked(&AUTOMATIONS).selected != want_sel {
+            s.kernel.slots.get_mut(&AUTOMATIONS).selected = want_sel;
+            changed = true;
+        }
+    } else if !any_rows && has_sel {
+        s.kernel.slots.get_mut(&AUTOMATIONS).selected = None;
         changed = true;
     }
 
-    if s.kernel.slots.untracked(&AUTOMATIONS).fixture_mode {
+    if fixture_mode {
+        s.kernel.slots.untracked(&AUTOMATIONS).wake.set(PollWake::Idle);
         return changed;
     }
-    if !s.settings.automations() {
-        if !s.kernel.slots.untracked(&AUTOMATIONS).servers.is_empty() {
-            let st = s.kernel.slots.get_mut(&AUTOMATIONS);
-            st.servers.clear();
-            changed = true;
-        }
-        return changed;
-    }
-
     let listed = crate::servers::runtime::listed();
-    let open = *s.route == Route::Automations && !s.settings_open();
     let interval = if open { OPEN_INTERVAL_SECS } else { BG_INTERVAL_SECS };
     let active_dir = match &*s.route {
         Route::Session { id, .. } => s.session(id).map(|i| i.directory.clone()),
         Route::Draft(_) => Some(s.draft_dir().to_owned()),
         Route::Home | Route::Automations => None,
     };
-    let tab_dirs: Vec<(ServerKey, String)> = s
-        .tabs
-        .iter()
-        .filter(|t| !t.directory.is_empty())
-        .map(|t| (t.server.clone(), t.directory.clone()))
-        .collect();
+    let tab_dirs: Vec<(ServerKey, String)> = if open {
+        s.tabs
+            .iter()
+            .filter(|t| !t.directory.is_empty())
+            .map(|t| (t.server.clone(), t.directory.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let proj_dirs: Vec<String> = if open {
         s.used_projects().iter().map(|p| p.directory.clone()).collect()
     } else {
@@ -396,30 +438,70 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     };
     let active_srv = crate::servers::runtime::active(s).clone();
 
+    let is_due = |srv: &ServerState| -> bool {
+        let offered = srv.commands.values().any(|c| *c == CmdOffer::Offered);
+        match srv.phase {
+            FetchPhase::Idle => true,
+            FetchPhase::Loaded { last_at } if (!srv.rows.is_empty() || offered) && now - last_at >= interval => true,
+            FetchPhase::Failed { last_at } if offered && now - last_at >= interval => true,
+            _ => false,
+        }
+    };
+
+    // Inspect untracked first so idle polls never bump the Tracked slot or allocate collections.
+    let needs_mut = {
+        let st = s.kernel.slots.untracked(&AUTOMATIONS);
+        st.servers.keys().any(|k| !listed.iter().any(|l| !l.signed_out && l.key == *k))
+            || listed.iter().filter(|l| !l.signed_out).any(|item| {
+                let Some(srv) = st.servers.get(&item.key) else {
+                    return true;
+                };
+                if srv
+                    .server
+                    .as_ref()
+                    .is_none_or(|cur| cur.base != item.server.base || cur.auth_header() != item.server.auth_header())
+                {
+                    return true;
+                }
+                if is_due(srv) {
+                    return true;
+                }
+                if item.key == active_srv {
+                    if let Some(d) = &active_dir
+                        && !d.is_empty()
+                        && !srv.commands.contains_key(d)
+                    {
+                        return true;
+                    }
+                    if proj_dirs.iter().any(|d| !d.is_empty() && !srv.commands.contains_key(d)) {
+                        return true;
+                    }
+                }
+                if open
+                    && (tab_dirs.iter().any(|(tk, td)| *tk == item.key && !td.is_empty() && !srv.commands.contains_key(td))
+                        || srv.rows.iter().any(|r| !r.directory.is_empty() && !srv.commands.contains_key(&r.directory)))
+                {
+                    return true;
+                }
+                false
+            })
+    };
+
     let mut to_fetch: Vec<(ServerKey, Server)> = Vec::new();
     let mut to_check_cmd: Vec<(ServerKey, Server, String)> = Vec::new();
 
-    {
+    if needs_mut {
         let st = s.kernel.slots.get_mut(&AUTOMATIONS);
-        let live_keys: HashSet<ServerKey> = listed.iter().filter(|l| !l.signed_out).map(|l| l.key.clone()).collect();
-        st.servers.retain(|k, _| live_keys.contains(k));
+        st.servers.retain(|k, _| listed.iter().any(|l| !l.signed_out && l.key == *k));
 
         for item in &listed {
             if item.signed_out {
                 continue;
             }
             let srv = st.servers.entry(item.key.clone()).or_default();
-            srv.label = item.name.clone();
             srv.server = Some(item.server.clone());
 
-            let offered = srv.commands.values().any(|c| *c == CmdOffer::Offered);
-            let due = match srv.phase {
-                FetchPhase::Idle => true,
-                FetchPhase::Loaded { last_at } if (!srv.rows.is_empty() || offered) && now - last_at >= interval => true,
-                FetchPhase::Failed { last_at } if offered && now - last_at >= interval => true,
-                _ => false,
-            };
-            if due {
+            if is_due(srv) {
                 srv.phase = FetchPhase::Pending;
                 to_fetch.push((item.key.clone(), item.server.clone()));
             }
@@ -452,53 +534,74 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    let results = Arc::clone(&s.kernel.slots.untracked(&AUTOMATIONS).results);
-    let waker = (*s.waker).clone();
+    if !to_fetch.is_empty() || !to_check_cmd.is_empty() {
+        let results = Arc::clone(&s.kernel.slots.untracked(&AUTOMATIONS).results);
+        let waker = s.launch.inbox_wake.clone().or_else(|| (*s.waker).clone());
 
-    for (key, server) in to_fetch {
-        let (results, waker, key_back) = (Arc::clone(&results), waker.clone(), key.clone());
-        if rune::task::spawn("automations-list", move || {
-            let res = server.list_automations().map_err(|e| e.to_string());
-            if let Ok(mut q) = results.lock() {
-                q.push(BgResult::List { server: key, res });
+        for (key, server) in to_fetch {
+            let (results, waker, key_back) = (Arc::clone(&results), waker.clone(), key.clone());
+            if rune::task::spawn("automations-list", move || {
+                let res = server.list_automations().map_err(|e| e.to_string());
+                if let Ok(mut q) = results.lock() {
+                    q.push(BgResult::List { server: key, res });
+                }
+                if let Some(w) = waker {
+                    w();
+                }
+            })
+            .is_err()
+            && let Some(srv) = s.kernel.slots.get_mut(&AUTOMATIONS).servers.get_mut(&key_back)
+            {
+                srv.phase = FetchPhase::Idle;
             }
-            if let Some(w) = waker {
-                w();
+        }
+
+        for (key, server, directory) in to_check_cmd {
+            let (results, waker, key_back, dir_back) = (Arc::clone(&results), waker.clone(), key.clone(), directory.clone());
+            if rune::task::spawn("automations-cmd", move || {
+                let offered = server.has_slash_command(&directory, "automation").unwrap_or(false);
+                if let Ok(mut q) = results.lock() {
+                    q.push(BgResult::Command { server: key, directory, offered });
+                }
+                if let Some(w) = waker {
+                    w();
+                }
+            })
+            .is_err()
+            && let Some(srv) = s.kernel.slots.get_mut(&AUTOMATIONS).servers.get_mut(&key_back)
+            {
+                srv.commands.remove(&dir_back);
             }
-        })
-        .is_err()
-        && let Some(srv) = s.kernel.slots.get_mut(&AUTOMATIONS).servers.get_mut(&key_back)
-        {
-            srv.phase = FetchPhase::Idle;
         }
     }
 
-    for (key, server, directory) in to_check_cmd {
-        let (results, waker, key_back, dir_back) = (Arc::clone(&results), waker.clone(), key.clone(), directory.clone());
-        if rune::task::spawn("automations-cmd", move || {
-            let offered = server.has_slash_command(&directory, "automation").unwrap_or(false);
-            if let Ok(mut q) = results.lock() {
-                q.push(BgResult::Command { server: key, directory, offered });
-            }
-            if let Some(w) = waker {
-                w();
+    // Arm at most one wake for the earliest server that will actually become due next.
+    let want_due = s
+        .kernel
+        .slots
+        .untracked(&AUTOMATIONS)
+        .servers
+        .values()
+        .filter_map(|srv| {
+            let offered = srv.commands.values().any(|c| *c == CmdOffer::Offered);
+            match srv.phase {
+                FetchPhase::Loaded { last_at } if !srv.rows.is_empty() || offered => Some(last_at + interval),
+                FetchPhase::Failed { last_at } if offered => Some(last_at + interval),
+                _ => None,
             }
         })
-        .is_err()
-        && let Some(srv) = s.kernel.slots.get_mut(&AUTOMATIONS).servers.get_mut(&key_back)
-        {
-            srv.commands.remove(&dir_back);
-        }
+        .reduce(f64::min);
+    let st = s.kernel.slots.untracked(&AUTOMATIONS);
+    let mut wake = st.wake.get();
+    if let Some(due) = step_wake(&mut wake, WakeEvent::Sync { now, want_due }) {
+        tx.wake_at(due);
     }
-
-    if !s.kernel.slots.untracked(&AUTOMATIONS).servers.is_empty() {
-        tx.wake_after(std::time::Duration::from_secs_f64(interval));
-    }
+    st.wake.set(wake);
 
     changed
 }
 
-pub fn seed_fixture(s: &mut App, server_label: &str, rows: Vec<AutomationInfo>, offered_dirs: &[&str]) {
+pub fn seed_fixture(s: &mut App, rows: Vec<AutomationInfo>, offered_dirs: &[&str]) {
     let key = crate::servers::runtime::active(s).clone();
     let mut commands = HashMap::new();
     for d in offered_dirs {
@@ -508,7 +611,6 @@ pub fn seed_fixture(s: &mut App, server_label: &str, rows: Vec<AutomationInfo>, 
     servers.insert(
         key,
         ServerState {
-            label: server_label.to_owned(),
             server: None,
             phase: FetchPhase::Loaded { last_at: *s.clock },
             rows,
@@ -521,6 +623,7 @@ pub fn seed_fixture(s: &mut App, server_label: &str, rows: Vec<AutomationInfo>, 
     st.query = Default::default();
     st.selected = None;
     st.show_done = false;
+    st.folds = Default::default();
     st.mutate = MutatePhase::Idle;
     st.delete_modal = DeleteModal::Closed;
 }

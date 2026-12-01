@@ -169,7 +169,8 @@ fn changed<'a>(c: &Call<'a>, f: &'a Value) -> Option<Entry<'a>> {
     (additions > 0 || deletions > 0).then_some(Entry { call: *c, path, kind, additions, deletions, source: Source::Patch(patch) })
 }
 
-/// A run of file tools: one card of a row per path they changed, each shut until pressed or
+/// A run of file tools (or a script's diff-bearing changes): each changed path is its own
+/// rounded card separated by the small timeline gap (`timeline-next.css:76-94`, `opencode#67341`),
 /// open as Timeline detail's Edits say.
 pub fn group<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call]) -> El {
     group_with(s, p, cx, calls, s.timeline_detail().expanded(crate::detail::Category::Edit))
@@ -201,8 +202,8 @@ fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bo
         let d = Display::of(s, cx, pending, false);
         return still(trigger(s, p, cx, first, d, Trigger { title: title.into(), ..Default::default() }, Press::None, None));
     }
-    // Each changed file is its own rounded card, separated by the small timeline gap
-    // (`timeline-next.css:53-68`).
+    // Every changed file (direct edit or Code Mode script) renders as its own rounded card
+    // separated by `rhythm::S` (`timeline-next.css:76-94`, `opencode#67341`).
     let mut card = col().key("files").w_full().gap(crate::timeline::rhythm::S);
     let mut keyed: Vec<&str> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -215,8 +216,7 @@ fn group_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], open: bo
     card
 }
 
-/// One file's card, and under it the change while open, and the file's errors.
-#[allow(clippy::too_many_arguments)]
+/// One file's rounded card, and under it the change while open, and the file's errors.
 fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item, row_key: String, default_open: bool) -> El {
     let shown = super::session_relative(s, cx.session, item.path);
     let k = sub_key(group, format!("file:{shown}"));
@@ -298,7 +298,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
     if open {
         let corner = if end { RADIUS } else { 0.0 };
         let diffs = item.diffs();
-        let views = col().key("views").w_full().children(diffs.into_iter().map(|fd| super::diff::view::<S>(p, fd)));
+        let plain_add = item.kind() == Kind::Add;
+        let views = col().key("views").w_full().children(diffs.into_iter().map(|fd| super::diff::view::<S>(p, fd, plain_add)));
         // Flush under the row, a hairline over the change (`edit-content`); the row's bottom
         // border is the content's top, which has none of its own (`border-top: 0`). No reveal
         // transition: official mounts the diff directly (`patch.tsx:157-167`, `accordion.css`)
@@ -321,7 +322,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
         // An intentional Rune extra: Desktop lists a file's errors under a lone edit or write but
         // never in a group's file card. Here they close the file's part of the card, 1 pt up so
         // their divider stands in for the bottom border of the row or the change above.
-        let inner = (RADIUS - 1.0).max(0.0);
+        let err_r = RADIUS;
+        let inner = (err_r - 1.0).max(0.0);
         out = out.child(
             col()
                 .key("errors")
@@ -330,8 +332,8 @@ fn file_item<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, group: &str, item: &Item,
                 .border_sides([0.0, 1.0, 1.0, 1.0], p.border)
                 .border_layout()
                 .fill(p.bg_base)
-                .corners([0.0, 0.0, RADIUS, RADIUS])
-                .clip_corners([0.0, 0.0, RADIUS, RADIUS])
+                .corners([0.0, 0.0, err_r, err_r])
+                .clip_corners([0.0, 0.0, err_r, err_r])
                 .child(errors.corners([0.0, 0.0, inner, inner])),
         );
     }
@@ -358,10 +360,9 @@ fn change(p: &Pal, item: &Item) -> Option<El> {
         }
     }
 }
-/// A script's change without a diff to show (`ScriptChanges`' `file-counts`, past the size cap,
-/// a binary file or counts alone): the file's icon, its muted directory and name, then "Created",
-/// "Deleted" or its `+N -M`, each count only where it isn't zero (`markEmpty`). 13 px on a line
-/// 6 above and below, with no card around it, so such rows sit flush.
+/// A script's change without a diff to show (`ScriptChanges`' `file-counts`, `timeline-next.css:54-65`,
+/// `opencode#67341`): 32 pt bordered rounded card matching the file accordion header without a chevron,
+/// with `+N -M` / "Created" / "Deleted" sitting beside the file name (`flex: 0 1 auto`).
 pub fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &Value) -> El {
     let path = file["file"].as_str().unwrap_or("");
     let shown = super::session_relative(s, cx.session, path);
@@ -369,7 +370,7 @@ pub fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &
         Some(at) => (&shown[..=at], &shown[at + 1..]),
         None => ("", shown),
     };
-    let mut words = row().key("name").dir(rune::Direction::Ltr).grow(1.0).shrink().min_w(0.0).center_y();
+    let mut words = row().key("name").dir(rune::Direction::Ltr).shrink().min_w(0.0).center_y();
     if !dir.is_empty() {
         words = words.child(text(dir.to_owned()).key("dir").font(PATH).color(p.muted).truncate_head().shrink().min_w(0.0));
     }
@@ -391,9 +392,14 @@ pub fn counts_row<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, key: String, file: &
     row()
         .key(key)
         .w_full()
-        .py(6.0)
+        .h(32.0)
+        .px(12.0)
         .gap(8.0)
         .center_y()
+        .radius(RADIUS)
+        .fill(p.bg_base)
+        .border(1.0, p.border)
+        .border_layout()
         .role("group")
         .label(shown.to_owned())
         .child(icon(rune_theme_opencode::file_icons::file(name), 16.0).key("icon").color(p.text).a11y_hidden())

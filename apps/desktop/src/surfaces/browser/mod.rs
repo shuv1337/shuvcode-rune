@@ -34,6 +34,8 @@ mod preview_pool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod prompts;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod residency;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 mod scene;
@@ -85,6 +87,10 @@ mod web {
             false
         }
 
+        pub fn opens_as_page_for_session(&self, _: Option<&str>, _: &str) -> bool {
+            false
+        }
+
         pub fn open_workspace_preview_tab(&mut self, _: &str, _: &str, _: Option<SessionPane>, _: bool) -> u64 {
             0
         }
@@ -110,6 +116,10 @@ mod web {
         pub fn set_browser_window_minimized(&mut self, _: bool) {}
 
         pub fn close_browser_tabs_for_session(&mut self, _: &str) {}
+
+        pub fn hibernate_browser_tabs_for_session(&mut self, _: &str) {}
+
+        pub fn hibernate_orphaned_browser_tabs(&mut self) {}
     }
 }
 
@@ -186,6 +196,10 @@ mod native {
         /// Browser tab IDs rendered via `ui.browserSurface` inside each visible `(panel_sid, panel_key)`
         /// (ensures third-party plugins rendering browser surfaces stay awake while visible).
         pub panel_surfaces: std::cell::RefCell<HashMap<(String, String), Vec<u64>>>,
+        /// One-shot auto-wake retry guard for hibernated `RemoteServer` tabs refused with
+        /// `browser.proxy.required`, keyed by `tab_id -> "host:port"` so persistent engine refusals
+        /// never loop while a fresh tunnel port still auto-recovers once.
+        pub(crate) proxy_wake_tried: HashMap<u64, String>,
     }
 
     pub use super::keys::claims_app_shortcut;
@@ -331,6 +345,10 @@ mod native {
                 && self.browser_preview_supported()
         }
 
+        pub fn opens_as_page_for_session(&self, sid: Option<&str>, path: &str) -> bool {
+            self.opens_as_page(path) && self.browser_offers_workspace(sid)
+        }
+
         /// Zero-allocation lookup of the browser tab the page's side panel has selected, whichever
         /// session of the routed session's family owns it (a subagent draws on its root's strip).
         pub fn active_browser_tab_id(&self) -> Option<u64> {
@@ -372,7 +390,7 @@ mod native {
         pub fn default_browser_tab_for_session(&self, sid: &str) -> Option<u64> {
             self.active_browser_tab_for_session(sid)
                 .or_else(|| self.workspace_panes.browser.session_tabs.get(sid)?.iter().rev().copied().find(|&id| self.workspace_panes.browser.host.tab(id).is_some()))
-                .or_else(|| self.workspace_panes.browser.host.focused_tab_id())
+                .or_else(|| self.workspace_panes.browser.host.focused_tab_id().filter(|&id| !crate::plugin_host::native::embeds::is_embed_tab(self, id)))
         }
 
         /// The pane of the routed session's selected browser tab while the keyboard is in it: its
@@ -617,6 +635,7 @@ mod native {
         }
 
         pub fn navigate_browser_tab_with_agent(&mut self, id: u64, url: &str, agent: bool) {
+            self.workspace_panes.browser.proxy_wake_tried.remove(&id);
             if !agent {
                 self.note_browser_addressed(id);
                 crate::plugin_host::services::browser_contract::revoke_tab(self, id);
@@ -664,6 +683,20 @@ mod native {
                     super::rpc::grant_remote_navigation(self, sid.as_deref(), &resolved);
                 }
                 self.workspace_panes.browser.host.reopen_tab_as_web(id, &resolved, ctx);
+                return;
+            }
+            let hibernated_ctx = self
+                .workspace_panes
+                .browser
+                .host
+                .tab(id)
+                .and_then(|t| t.residency().is_hibernated().then(|| t.context.clone()));
+            if let Some(ctx) = hibernated_ctx {
+                if !agent && matches!(ctx, browser_pane::ContextKind::RemoteServer { .. }) {
+                    super::rpc::grant_remote_navigation(self, sid.as_deref(), &resolved);
+                }
+                let focused = !agent && self.active_browser_tab_id() == Some(id);
+                self.wake_browser_tab_to_url(id, &resolved, ctx, focused);
                 return;
             }
             if !agent
@@ -732,6 +765,7 @@ mod native {
 
         /// Page `id`'s tab left its strip: the page closes and any preview server binding revokes.
         pub fn forget_browser_tab(&mut self, id: u64) {
+            self.workspace_panes.browser.proxy_wake_tried.remove(&id);
             self.prune_panel_surface_tab(id);
             self.forget_tab_marks(id);
             self.workspace_panes.browser.active_app_reviews.borrow_mut().remove(&id);
@@ -753,4 +787,4 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{BrowserPane, PendingDevtools};
+pub use native::{BrowserPane, PendingDevtools, claims_app_shortcut};

@@ -46,8 +46,8 @@ pub struct Dormant {
     pub asleep: BTreeMap<String, Asleep>,
     /// Every record read or made this launch; written back when one changed.
     records: Records,
-    /// Events kept for a plugin that started, handed to it at the next poll.
-    pub catch_up: BTreeMap<String, Vec<(String, serde_json::Value)>>,
+    /// Events kept for a plugin that started, handed to it at the next poll: `(server_id, ty, data)`.
+    pub catch_up: BTreeMap<String, Vec<(String, String, serde_json::Value)>>,
     /// Wake requests queued by views of this window since the last poll.
     asked: std::cell::RefCell<Vec<(String, Wait)>>,
     /// Count of settings-open retries for bundled settings plugins killed by a startup watchdog.
@@ -89,10 +89,15 @@ fn panel_rows(record: &Record) -> impl Iterator<Item = &opencode_plugin_runtime:
 /// plugin with no entry there needn't, nor one whose entries are all in its record: of fifteen
 /// built-ins a side panel restored on New tab started before its first frame, four have such an
 /// entry (strobe `rec_7ecdd3`, `rec_5a45c9`, `rec_2fd572`: 18.5 ms of plugin starts).
+fn is_new_tab_slot(e: &opencode_plugin_runtime::dormant::Entry) -> bool {
+    matches!(e.spec.get("at").and_then(|v| v.as_str()), Some("session.panel.new" | "session.panel.new.list"))
+}
+
 pub(super) fn launcher_needs(record: &Record) -> bool {
     let asks = |e: &opencode_plugin_runtime::dormant::Entry, name: &str| e.fns.iter().any(|f| f == name);
     let panel = record.window.get("panels").is_some_and(|es| es.iter().any(|e| !asks(e, "list") && asks(e, "enabled") && e.spec.get("launcher").and_then(|v| v.as_bool()) != Some(false)));
-    panel || panel_rows(record).any(|e| asks(e, "when"))
+    let new_tab_slot = record.window.get("slots").is_some_and(|es| es.iter().any(is_new_tab_slot));
+    panel || new_tab_slot || panel_rows(record).any(|e| asks(e, "when"))
 }
 /// The records as written last: none when there are none yet, they don't read, or are of another
 /// version. Before the first frame this is the boot packet's, so it reads no file.
@@ -135,7 +140,7 @@ pub fn note_started(app: &mut App, i: usize) {
         locale: opencode_i18n::locale().id().to_owned(),
         window: record_kinds(&p.half.contribs.borrow(), &[]),
         app: app_half,
-        events: p.half.events.borrow().iter().map(|(_, prefix, _)| prefix.clone()).collect(),
+        events: p.half.events.borrow().iter().map(|(_, prefix, _, _)| prefix.clone()).collect(),
         signals,
     };
     let d = &mut app.plugins.dormant;
@@ -206,9 +211,14 @@ fn busy(app: &App, i: usize, id: &str) -> bool {
         Overlay::Popover { plugin, .. } | Overlay::PillMenu { plugin, .. } => &**plugin == id,
         Overlay::Closed => false,
     };
-    half.procs.is_busy() || !half.held.borrow().is_empty()
+    half.procs.is_busy() || half.sockets.is_busy() || half.watchers.is_busy() || !half.held.borrow().is_empty()
+        || app.plugins.shared.audio.borrow().is_busy_for(id)
         || app.plugins.dialog.as_ref().is_some_and(|d| &*d.plugin == id) || overlay
-        || super::app_half::each(|a| (&*a.half.id == id).then(|| a.half.procs.is_busy() || !a.half.held.borrow().is_empty())).into_iter().any(|b| b)
+        || super::app_half::each(|a| {
+            (&*a.half.id == id).then(|| {
+                a.half.procs.is_busy() || a.half.sockets.is_busy() || a.half.watchers.is_busy() || !a.half.held.borrow().is_empty()
+            })
+        }).into_iter().any(|b| b)
 }
 
 /// One window's dormant app half `id` is gone (it started, was turned off, or its window closed).
@@ -399,7 +409,7 @@ pub fn recorded_fn(app: &App, id: &str, kind: &str, key: &str, name: &str) -> bo
 /// The side region's New tab view or its `+` menu is opening: any queued or dormant plugins with
 /// entries there (panels, `session.panel` rows) start, so the entries are the ones they offer.
 pub fn wake_launchers(app: &mut App) -> bool {
-    let adopted = super::boot::adopt_later_kinds(app, &["Panel", "MenuItem"]);
+    let adopted = super::boot::adopt_later_kinds(app, &["Panel", "MenuItem", "Slot"]);
     // A plugin whose entries there are all in its record (`launcher_needs`) stays asleep: the
     // view lists them from it (`panels::asleep_launchers`), and opening one starts it. A launch
     // reaches this before its first frame, for a side panel saved on New tab
@@ -497,7 +507,8 @@ fn for_session(app: &App, session: &str) -> Vec<String> {
         .asleep
         .iter()
         .filter(|(id, a)| {
-            let slot = has(a, "slots") && (id.as_str() != "debug" || super::first_screen::debug_bar_shown());
+            let non_new_tab_slot = a.record.window.get("slots").is_some_and(|es| es.iter().any(|e| !is_new_tab_slot(e)));
+            let slot = non_new_tab_slot && (id.as_str() != "debug" || super::first_screen::debug_bar_shown());
             let launcher = on_new_tab && launcher_needs(&a.record);
             slot || has(a, "composer_pills") || with_tabs.contains(&id.as_str()) || (files && has(a, "file_viewers")) || launcher
         })
@@ -535,14 +546,14 @@ pub fn want_pills(app: &App) -> bool {
     !ids.is_empty()
 }
 
-/// Keeps server event `ty` for each dormant plugin that listened for it.
-pub fn buffer_event(app: &App, ty: &str, data: &serde_json::Value) {
+/// Keeps server event `ty` from `server_id` for each dormant plugin that listened for it.
+pub fn buffer_event(app: &App, server_id: &str, ty: &str, data: &serde_json::Value) {
     for a in app.plugins.dormant.asleep.values().filter(|a| a.record.events.iter().any(|p| ty.starts_with(p.as_str()))) {
         let mut events = a.events.borrow_mut();
         if events.len() >= KEPT_EVENTS {
             events.pop_front();
         }
-        events.push_back((ty.to_owned(), data.clone()));
+        events.push_back((server_id.to_owned(), ty.to_owned(), data.clone()));
     }
 }
 

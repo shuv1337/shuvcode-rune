@@ -8,8 +8,6 @@
 <p align="center">
   <img src="https://img.shields.io/badge/engine-Rune-242424?style=flat-square&labelColor=161616" alt="Engine: Rune" height="20">
   <img src="https://img.shields.io/badge/backends-Metal%20%C2%B7%20DX12%20%C2%B7%20Vulkan%20%C2%B7%20WebGPU-242424?style=flat-square&labelColor=161616" alt="Backends: Metal, DX12, Vulkan, WebGPU" height="20">
-  <img src="https://img.shields.io/badge/electron-0%20MB-242424?style=flat-square&labelColor=161616" alt="Electron: 0 MB" height="20">
-  <img src="https://img.shields.io/badge/tests-0-242424?style=flat-square&labelColor=161616" alt="Tests: 0" height="20">
 </p>
 
 <p align="center">
@@ -29,6 +27,24 @@ Start your local **Shuvcode** background service (`shuvcode service start`) or p
 - **Never spawns a local server:** `Shuvcode (Rune)` only connects to already-running servers; it never installs or launches a local OpenCode sidecar, and never auto-updates from upstream Anomaly release feeds.
 
 See [`docs/fork-contract.md`](docs/fork-contract.md) for the complete identity, compatibility boundary, and upstream-sync policy.
+
+## What's inside
+
+<p align="center">
+  <img src="docs/assets/showcase-terminal.png" alt="Side tabs, session timeline, and Ghostty-VT terminal pane" width="49%">
+  <img src="docs/assets/showcase-diagram.png" alt="Native GPU vector sequence diagram in light mode" width="49%">
+</p>
+<p align="center">
+  <img src="docs/assets/showcase-appearance.png" alt="Settings Appearance showing Windfoil GPU outline text rendering" width="49%">
+  <img src="docs/assets/showcase-egg.png" alt="New-session wordmark Easter egg: 800-pin 3D GPU board and lodger" width="49%">
+</p>
+
+- **Windfoil GPU text.** Draws each glyph's exact coverage directly from its vector outline on the GPU, so text stays sharp while zooming or moving.
+- **Zero Chromium at startup.** The built-in browser pane (`⌃⌘B` / `Ctrl+Alt+B`) fetches an isolated CEF sidecar (`apps/browser-engine`) lazily on demand. If you never open it, you never pay for it.
+- **Real native engines.** **Ghostty-VT** (`libghostty-vt`) terminal tabs, virtualized syntax-highlighted code and split diffs (`opencode-code-view`), native GPU ```` ```ui ```` generative UI and vector diagrams (`rune-parts`), lazy-downloaded Word/Excel/PowerPoint previews (`apps/office-engine` + `office-protocol`), local **Hex** voice dictation (`hex-client`), crash-safe SQLite with an mmap draft journal (`opencode-storage`), and 63 locales with RTL.
+- **0 ms UI iteration.** Built-in `--!strict` Luau plugins (`plugins/*`) reload live in place with `--plugin-hot` without touching `rustc`.
+- **Headless eyes, zero tests.** By policy, this repo has no automated tests or mocks (*"Application code is truth"*, see [AGENTS.md](AGENTS.md)). The binary renders any scene or 111-story playground view offscreen to PNG (`--snap`), dumps its live element tree (`--tree`), and replays scripted input (`--script`).
+- **Weird things built right in.** Pull on the final `e` of the wordmark on a new-session tab — something lives inside it, and pulling it out pops the letters into an 800-pin 3D GPU board and Brick Breaker with synthesized sound (`features/egg`). Press `⌘⇧⌥R` (`Dev › Rewind`) to freeze the last minute of layout frames and scrub a glitch frame by frame.
 
 ## Run from source
 
@@ -50,14 +66,6 @@ pwsh scripts/dev-fast.ps1    # Windows
 | **Standalone `session-view` playground** (no server) | `cargo run -p session-view --example read_only` |
 | **Local macOS `.app`** (`~/Applications/Shuvcode (Rune).app`) | `apps/desktop/scripts/dev.sh` (or `--release`) |
 | **Browser `wasm32`/WebGPU** (`apps/web`) | `pwsh scripts/web.ps1` |
-
-## What's inside
-
-- **Windfoil GPU text.** Draws each glyph's exact coverage directly from its vector outline on the GPU.
-- **Zero Chromium at startup.** The built-in browser pane (`⌃⌘B` / `Ctrl+Alt+B`) fetches the shared CEF sidecar lazily on demand.
-- **Real native engines.** **Ghostty-VT** (`libghostty-vt`) terminal tabs, virtualized syntax-highlighted code and split diffs (`opencode-code-view`), native GPU ```` ```ui ```` generative UI and vector diagrams (`rune-parts`), Word/Excel/PowerPoint previews via Vello (`office-preview`), local **Hex** voice dictation (`hex-client`), crash-safe SQLite with an mmap draft journal (`opencode-storage`), and 63 locales with RTL.
-- **0 ms UI iteration.** Built-in `--!strict` Luau plugins (`plugins/*`) reload live in place with `--plugin-hot` without touching `rustc`.
-- **Headless eyes, zero tests.** By upstream policy (see [AGENTS.md](AGENTS.md)), this repo has no automated tests or mocks; verify changes by building, running the app, and running the guardrails.
 
 ## Architecture
 
@@ -84,6 +92,7 @@ pwsh scripts/guardrails.ps1    # Windows PowerShell
 Check or merge incoming commits from `upstream/dev`:
 
 ```sh
+scripts/fork-sync-triage.sh    # JSON preflight for origin/dev against upstream/dev
 scripts/fork-sync.sh           # inspect incoming upstream/dev commits
 scripts/fork-sync.sh --merge   # fetch and merge upstream/dev into current branch
 ```
