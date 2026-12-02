@@ -14,6 +14,7 @@
 //! console's text, a diff's lines and their colours are worked out once per change, not once
 //! per commit.
 
+pub mod codemode;
 mod console;
 mod details;
 mod diff;
@@ -167,7 +168,8 @@ pub fn shows_body<S: TimelineHost>(s: &S, cx: Ctx, c: &Call) -> bool {
 pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes: bool) -> bool {
     let cx = if opencode_kit::model::shell_message(c.metadata) { Ctx { live: true, ..cx } } else { cx };
     let stopped_shell = matches!(c.name, "shell" | "bash") && crate::activity::rules::stopped(c.status, c.metadata);
-    if *c.status == ToolStatus::Error && c.name != "execute" && !stopped_shell {
+    let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
+    if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
         return crate::disclosure::is_open(s, &key(c.id), default_open(s, c));
     }
     match c.name {
@@ -177,19 +179,24 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
         }
         "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
-        "execute" => {
-            let calls = execute::calls(c.metadata);
-            let err = execute::error(c);
-            let out = execute::script_output_text(c);
-            let flat = s.full_codemode(cx.session);
-            let output_here = !out.is_empty() && !(flat && after_changes);
-            let opens = !calls.is_empty() || err.is_some() || output_here;
-            if flat { opens } else { Display::of(s, cx, c, opens).open() }
+        "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
+            let call = if crate::activity::rules::stopped(c.status, c.metadata) {
+                Call { status: &ToolStatus::Completed, ..*c }
+            } else {
+                *c
+            };
+            execute::shows_flat_body(&call, after_changes)
         }
+        "execute" => false,
         "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::draws_card(c),
         "websearch" => {
             let out = output(c);
             let opens = !busy(c.status, cx.live) && (out.len() > 8192 || !plain::urls(out).is_empty());
+            Display::of(s, cx, c, opens).open()
+        }
+        name if crate::turns::codemode::split_tool_namespace(name).is_some() => {
+            let repeat = crate::turns::codemode::repeat_count_of(c.metadata);
+            let opens = codemode::mcp_expandable_in(c.input, name, repeat, lists::column(cx.session));
             Display::of(s, cx, c, opens).open()
         }
         _ => false,
@@ -213,19 +220,34 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
         // A command the user stopped shows as one that ran, its row saying it was stopped
         // (`ToolDisplay`'s `stopped`).
         let stopped_shell = matches!(c.name, "shell" | "bash") && crate::activity::rules::stopped(c.status, c.metadata);
-        if *c.status == ToolStatus::Error && c.name != "execute" && !stopped_shell {
+        let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
+        if *c.status == ToolStatus::Error && (script_error || c.name != "execute") && !stopped_shell {
             return error::card(s, p, cx.session, c);
         }
         match c.name {
             "shell" if opencode_kit::model::shell_message(c.metadata) => shell_message(s, p, cx, c),
             "shell" | "bash" => console::shell(s, p, cx, c),
-            "execute" => execute::execute(s, p, cx, c, after_changes),
+            // Under `full_codemode`, keep scripts as one flat Execute block (`tool-display.tsx:84,102`,
+            // `opencode#67434`); a stopped flat script draws as completed rather than failed.
+            "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
+                if crate::activity::rules::stopped(c.status, c.metadata) {
+                    let call = Call { status: &ToolStatus::Completed, ..*c };
+                    execute::execute(s, p, cx, &call, after_changes)
+                } else {
+                    execute::execute(s, p, cx, c, after_changes)
+                }
+            }
+            "execute" => codemode::script_tool(s, p, cx, c),
+            crate::turns::codemode::CODEMODE_SEARCH_TOOL => codemode::codemode_search_tool(s, p, cx, c),
+            crate::turns::codemode::CODEMODE_LLM_TOOL => codemode::codemode_llm_tool(s, p, cx, c),
             "edit" | "multiedit" | "write" | "patch" | "apply_patch" => files::group(s, p, cx, &[*c]),
+            "read" if crate::turns::codemode::repeat_count_of(c.metadata).is_some() => codemode::repeated_read_tool(s, p, cx, c),
             "read" => lists::read(s, p, cx, c),
             "list" | "glob" | "grep" => lists::search(s, p, cx, c),
             "webfetch" => lists::webfetch(s, p, cx, c),
             "websearch" => lists::websearch(s, p, cx, c),
             "skill" => lists::skill_group(s, p, cx, &[*c]),
+            name if crate::turns::codemode::split_tool_namespace(name).is_some() => codemode::mcp_tool(s, p, cx, c),
             _ => lists::generic(s, p, cx, c),
         }
     };
@@ -271,12 +293,19 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     }
     let mut h = std::hash::DefaultHasher::new();
     (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none(), s.reduced_motion(), s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
-    (s.full_codemode(cx.session), after_changes).hash(&mut h);
+    let flatten = s.flatten_code_mode();
+    let flat = s.full_codemode(cx.session) && !flatten;
+    (s.full_codemode(cx.session), flatten, after_changes).hash(&mut h);
     let copied = crate::copied::current(s);
     for c in calls {
         (c.id, c.name, std::mem::discriminant(c.status), s.tool_row_action_version(c.id)).hash(&mut h);
         fingerprint(c.input, &mut h);
-        fingerprint(c.metadata, &mut h);
+        if c.name == "execute" {
+            let (_, shown) = execute::shown_calls(s, c.id);
+            fingerprint_execute_metadata(c, shown, flat, &mut h);
+        } else {
+            fingerprint(c.metadata, &mut h);
+        }
         // The output the host read from the call's shell (`console::follow`).
         console::follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).map(str::len).hash(&mut h);
         // Each part of it the reader touched, and how: one shut where it opens by default reads
@@ -289,6 +318,52 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
     }
     // The memo keys its root with its own id, so the row keeps its keys one level down.
     rune::memo(format!("tm-{}", first.id), h.finish(), || col().w_full().child(build()))
+}
+
+/// Fingerprints an `execute` call's `metadata`, deeply hashing only the last `shown` valid
+/// `toolCalls` entries (those with string `tool`) that `execute::execute` renders while
+/// tracking total valid count (and hidden error positions when non-flat or errored).
+fn fingerprint_execute_metadata(c: &Call, shown: usize, flat: bool, h: &mut impl Hasher) {
+    let Some(o) = c.metadata.as_object() else {
+        fingerprint(c.metadata, h);
+        return;
+    };
+    (5u8, o.len()).hash(h);
+    let need_error_scan = !flat || execute::has_error(c);
+    for (k, x) in o {
+        k.hash(h);
+        if k == "toolCalls"
+            && let Value::Array(a) = x
+        {
+            // Walk backward to locate the exact start of the last `shown` string-`tool` calls.
+            let mut valid_tail = 0usize;
+            let mut start = a.len();
+            for (idx, item) in a.iter().enumerate().rev() {
+                if item["tool"].is_string() {
+                    valid_tail += 1;
+                    start = idx;
+                    if valid_tail == shown {
+                        break;
+                    }
+                }
+            }
+            let valid_before = a[..start].iter().filter(|v| v["tool"].is_string()).count();
+            (4u8, a.len(), valid_before + valid_tail).hash(h);
+            for item in a[start..].iter().filter(|v| v["tool"].is_string()) {
+                fingerprint(item, h);
+            }
+            if need_error_scan && start > 0 {
+                let first_err = a[..start].iter().position(|v| v["tool"].is_string() && v["status"] == "error");
+                let last_err = a[..start].iter().rposition(|v| v["tool"].is_string() && v["status"] == "error");
+                (first_err, last_err).hash(h);
+                if let Some(i) = first_err {
+                    fingerprint(&a[i], h);
+                }
+            }
+        } else {
+            fingerprint(x, h);
+        }
+    }
 }
 
 /// A cheap stand-in for `v`'s content: its shape, numbers, and each string's length and ends.
@@ -360,16 +435,27 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     // A row reads like a group's label (`timeline-next.css`, rows in an opened group): the tool
     // muted, what it worked on bright, counts muted, all at one weight.
     let mut words = row().key("words").gap(gap).center_y().shrink().min_w(0.0).child(title(s, p, &t.title, UI, d));
-    if let Some(sub) = t.subtitle.filter(|x| !x.is_empty()) {
+    // Match official `basic-tool.css:107-110, 152-155` (`white-space: nowrap; overflow: hidden`)
+    // by collapsing line breaks before `truncate_fade`, so multi-line inputs (such as MCP/plugin
+    // tool args) cannot expand vertically out of this fixed 28 pt row and paint over neighbours.
+    if let Some(sub) = t.subtitle.map(plain::one_line_owned).filter(|x| !x.is_empty()) {
         // `basic-tool.css:111` sets `font-variant-numeric: tabular-nums` (inherited under
         // `message-part.css:1438`), which in Inter widens digits and operators (`=`, `/`, `*`).
         let font = if t.code { TOOL_CODE.lh(16.0) } else { UI.features("\"tnum\"") };
         // A command reads left to right in any window; a path, a pattern or a task's words read
         // their own way, and fade at their own end.
         let dir = if t.code { rune::Direction::Ltr } else { rune::Direction::Auto };
-        words = words.child(readable(p, text(sub).key("subtitle").dir(dir).font(font).color(p.text).truncate_fade()).shrink().min_w(0.0));
+        let sub_el = readable(p, text(sub).key("subtitle").dir(dir).font(font).color(p.text).truncate_fade()).shrink().min_w(0.0);
+        // Intentionally align the monospace command onto the sans label's baseline (`basic-tool.css:79`,
+        // `shell-submessage.css:5`) rather than copying `timeline-next.css:713-717`'s `vertical-align: top`
+        // CSS line-box workaround, which leaves OpenMono sitting 1-2 px above Inter.
+        words = words.child(if t.code { crate::style::align_baseline(sub_el, UI, font) } else { sub_el });
     }
     for (k, a) in t.args.into_iter().enumerate() {
+        let a = plain::one_line_owned(a);
+        if a.is_empty() {
+            continue;
+        }
         // `basic-tool.css:157`: `font-variant-numeric: tabular-nums` on tool arguments.
         words = words.child(readable(p, text(a).key(format!("arg-{k}")).dir(rune::Direction::Auto).font(UI.features("\"tnum\"")).color(p.text).truncate_fade()).shrink().min_w(0.0));
     }
@@ -382,6 +468,9 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
     }
     if let Some((label, danger)) = t.tag {
         words = words.child(crate::activity::tag(p, &label, danger));
+    }
+    if let Some(badge) = codemode::repeat_badge(p, crate::turns::codemode::repeat_count_of(c.metadata)) {
+        words = words.child(badge);
     }
     let mut button = row().key(id.clone()).h(28.0).gap(if t.compact { 6.0 } else { 0.0 }).center_y().shrink().min_w(0.0).child(words);
     if let Press::Toggle(k) = press {
@@ -398,8 +487,9 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
             .hover_motion(HOVER_FADE, HOVER_FADE)
             .on_press_tx(crate::disclosure::set::<S>(k, d.open(), id));
     }
+    let code_act = source_execute_code_action(s, p, cx.session, c);
     let host = s.tool_row_action(p, cx.session, c);
-    let actions: Vec<El> = action.into_iter().chain(host).collect();
+    let actions: Vec<El> = action.into_iter().chain(code_act).chain(host).collect();
     // The subtitle a shell or execute drops while open fades out as the arrow and the buttons
     // beside it slide over.
     let line = row().key("line").w_full().h(28.0).gap(2.0).center_y().animate_layout();
@@ -416,6 +506,25 @@ fn title<S: TimelineHost>(s: &S, p: &Pal, t: &str, font: rune::TextStyle, d: Dis
         return crate::working::shimmer(s, p, t, font, 0.0).key("title");
     }
     text(t.to_owned()).key("title").font(font).color(p.muted)
+}
+
+/// Hover-only `</>` button that opens `ExecuteDetails` for the parent `execute` script of a
+/// flattened row when `flatten_code_mode` is enabled (`ExecuteCodeAction`,
+/// `packages/session-ui/src/timeline-next/tools/script.tsx:52-97`, `opencode#67515`).
+pub(super) fn source_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call) -> Option<El> {
+    if !s.flatten_code_mode() {
+        return None;
+    }
+    let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
+    if c.name == "execute" && !script_error {
+        return None;
+    }
+    if c.metadata["fromExecute"].as_bool() != Some(true) {
+        return None;
+    }
+    let source_id = c.metadata["sourceCallID"].as_str()?;
+    let viewable = s.with_transcript(session, |t| details::can_view_code(t, source_id)).unwrap_or(false);
+    viewable.then(|| execute::view_code_button::<S>(p, session, source_id).ml(4.0))
 }
 
 /// A tool with nothing to open: its trigger line, the hover group its buttons follow.

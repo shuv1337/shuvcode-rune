@@ -92,12 +92,12 @@ impl NarrowHost for App {
 
     fn location_trigger(&self, p: &Pal, session_id: &str) -> Option<El> {
         let info = self.session(session_id)?;
-        let project = self.project(&info.project);
+        let project = self.project_for_session(info);
         let name = crate::view::project_or_dir(project, &info.directory);
         let worktree = info
             .parent
             .is_none()
-            .then(|| crate::view::location::worktree_name(project, &info.directory))
+            .then(|| crate::view::location::worktree_name(self, project, &info.directory))
             .flatten();
         let collapse = if info.parent.is_some() { 2 } else { 0 };
         Some(crate::view::location::trigger(self, p, project, &name, worktree.as_deref(), collapse))

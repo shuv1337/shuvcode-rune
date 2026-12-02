@@ -4,20 +4,36 @@
 // compatibility/provenance boundaries break.
 //
 // Runs on Bun or Node >= 18. Wired into scripts/guardrails/run.mjs.
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(fileURLToPath(new URL("../..", import.meta.url)));
+const args = process.argv.slice(2);
+if (args.length !== 0 && !(args.length === 2 && args[0] === "--tree" && /^[0-9a-f]{40}$/.test(args[1]))) {
+  console.error("Usage: fork-boundary.mjs [--tree <tree-sha>]");
+  process.exit(2);
+}
+
+// Triage can check a git merge-tree result without checking it out.
+const tree = args[1];
+function git(...args) {
+  return execFileSync("git", args, { cwd: root, encoding: "utf8" });
+}
+const treePaths = tree && new Set(git("ls-tree", "-rz", "--name-only", tree).split("\0"));
 const errors = [];
 
+function exists(relPath) {
+  return treePaths ? treePaths.has(relPath) : existsSync(join(root, relPath));
+}
+
 function read(relPath) {
-  const full = join(root, relPath);
-  if (!existsSync(full)) {
+  if (!exists(relPath)) {
     errors.push(`missing required file: ${relPath}`);
     return null;
   }
-  return readFileSync(full, "utf8");
+  return tree ? git("show", `${tree}:${relPath}`) : readFileSync(join(root, relPath), "utf8");
 }
 
 function mustContain(relPath, needle, reason) {
@@ -40,7 +56,7 @@ function mustNotContain(relPath, needle, reason) {
 mustContain("docs/fork-contract.md", "shuv1337/shuvcode-rune", "fork contract repository");
 mustContain("docs/fork-contract.md", "anomalyco/opencode-rune", "upstream provenance");
 mustContain("LICENSE", "MIT License", "MIT license preserved");
-if (!existsSync(join(root, "THIRD_PARTY_NOTICES.md"))) {
+if (!exists("THIRD_PARTY_NOTICES.md")) {
   errors.push("missing THIRD_PARTY_NOTICES.md");
 }
 mustContain("README.md", "Shuvcode (Rune)", "canonical README title");

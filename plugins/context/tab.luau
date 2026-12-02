@@ -21,6 +21,8 @@ export type State = {
     -- Moves each time a row opens or shuts, for the tab's memo version.
     toggles: number,
     export: Export,
+    -- The session whose cached pages and parsed list are currently retained.
+    session: string?,
     -- Each session's messages Desktop holds, as last read, split once per answer and window.
     parsed: { [string]: { key: string, raws: { Raw } } },
     -- Each page of messages read, by its path: split once per answer.
@@ -56,12 +58,13 @@ local DASH = "\u{2014}"
 local STAT = table.freeze({ gap = 4, w = 0, grow = 1, minW = 0 } :: UiBoxProps)
 -- `packages/gui-plugins/src/context/tab.tsx:34-35` (`4d4a95a3239c`), `utilities.css:21-37`,
 -- `theme.css:8,12-13,16,19`: `.text-12-regular` & `.text-12-medium` are both `13px`, `line-height: 150%` (`19.5px`).
-local STAT_NAME = table.freeze({ size = 13, weight = "regular" :: FontWeight, lineHeight = 19.5, color = "text-weak" } :: UiTextProps)
+local STAT_NAME = table.freeze({ size = 13, weight = "regular" :: FontWeight, lineHeight = 19.5, color = "text-weak", wrap = true } :: UiTextProps)
 local STAT_VALUE = table.freeze({
     size = 13,
     weight = "medium" :: FontWeight,
     lineHeight = 19.5,
     color = "text-strong",
+    wrap = true,
     selectable = true,
 } :: UiTextProps)
 local STAT_LINE = table.freeze({ w = "full", gap = 16 } :: UiBoxProps)
@@ -109,6 +112,20 @@ local RAW_ROW = table.freeze({
     gap = 8,
     align = "center",
     border = "border-base",
+    fill = "bg-base",
+    hover = "surface-hover",
+    hoverTransition = "instant",
+} :: UiBoxProps)
+-- Subsequent rows omit the top border (`h = 31`) so adjacent 1 pt seams stay single without a negative virtualList gap.
+local RAW_ROW_NEXT = table.freeze({
+    role = "button",
+    w = "full",
+    h = 31,
+    px = 13,
+    gap = 8,
+    align = "center",
+    border = "border-base",
+    borderSides = { 0, 1, 1, 1 },
     fill = "bg-base",
     hover = "surface-hover",
     hoverTransition = "instant",
@@ -378,7 +395,7 @@ local function rawMessages(
         local id, kind, isOpen = m.id, m.kind, opened[i]
         local last = i == #raws
         local created = m.created
-        local header = ui.row(RAW_ROW, {
+        local header = ui.row(if i == 1 then RAW_ROW else RAW_ROW_NEXT, {
             key = `raw-{id}`,
             label = `{kind} {id}`,
             corners = RAW_CORNERS[if i == 1 then 1 else 0][if last and not isOpen then 1 else 0],
@@ -409,7 +426,6 @@ local function rawMessages(
         ui.virtualList({
             key = "context-raw",
             scrollY = false,
-            gap = -1,
             w = "full",
             count = #raws,
             estimatedRowHeight = 32,
@@ -472,7 +488,40 @@ end
 -- the host's `windowStart` (the window's arithmetic is the host's, `context_window.rs`) to the
 -- newest, read newest first in pages (80, then 100 at a time) until the start shows. Nil until they're known; what showed
 -- stays while a page loads.
+local function prunePages(env: Env, keep: { [string]: boolean })
+    local stale: { string } = {}
+    for cachedPath in env.state.pages do
+        if not keep[cachedPath] then
+            table.insert(stale, cachedPath)
+        end
+    end
+    for _, cachedPath in stale do
+        env.state.pages[cachedPath] = nil
+        env.Server:Invalidate(cachedPath)
+    end
+end
+
 local function held(env: Env, sid: string, session: Session?): ({ Raw }?, string)
+    -- Switching sessions releases the previous session's cached pages and Server:Resource entries
+    -- immediately so multi-megabyte raw message histories do not accumulate toward the VM heap cap.
+    local prev = env.state.session
+    if prev ~= sid then
+        if prev ~= nil and prev ~= "" then
+            env.state.parsed[prev] = nil
+            local prefix = `/api/session/{prev}/`
+            local drop: { string } = {}
+            for cachedPath in env.state.pages do
+                if string.sub(cachedPath, 1, #prefix) == prefix then
+                    table.insert(drop, cachedPath)
+                end
+            end
+            for _, cachedPath in drop do
+                env.state.pages[cachedPath] = nil
+            end
+            env.Server:Invalidate(prefix)
+        end
+        env.state.session = sid
+    end
     local start = if session then session.windowStart else nil
     if start == "" then
         return nil, "unknown"
@@ -492,7 +541,9 @@ local function held(env: Env, sid: string, session: Session?): ({ Raw }?, string
     end
     local key = `{start}:{inbox.generation}`
     local newest: { Raw } = {}
+    local used: { [string]: boolean } = {}
     while true do
+        used[path] = true
         local raws, next, generation = page(env, path, version)
         if raws == nil then
             local cached = env.state.parsed[sid]
@@ -501,6 +552,7 @@ local function held(env: Env, sid: string, session: Session?): ({ Raw }?, string
         key ..= `:{generation}`
         local cached = env.state.parsed[sid]
         if cached and cached.key == key then
+            prunePages(env, used)
             return cached.raws, key
         end
         local found = false
@@ -512,6 +564,7 @@ local function held(env: Env, sid: string, session: Session?): ({ Raw }?, string
             end
         end
         if found or start == nil or next == nil then
+            prunePages(env, used)
             local shown: { Raw } = table.create(#newest)
             for i = #newest, 1, -1 do
                 table.insert(shown, newest[i])

@@ -1,9 +1,10 @@
 //! The changes a script made to files (`session-ui/src/tools/tool-renderer.tsx`'s
-//! `ScriptChanges`, anomalyco/opencode#65002 and #65247): one card each, in order, so the same file
-//! changed twice is two cards. A change with a diff draws as a direct patch's file does, through
-//! the same card ([`super::file_group`]); one without (past the size cap, a binary file, counts
-//! alone) reads as a patch's file header does ([`super::files::counts_row`]). Each opens by the
-//! change's own id, which only appends as the script runs, so an open card keeps its place.
+//! `ScriptChanges`, `timeline-next.css:48-88`, `opencode#67341`):
+//! each changed file renders as its own separate rounded card separated by `CARD_GAP` (`16 pt` /
+//! `--timeline-gap-s`), merging repeated diff-bearing changes to the same path under one card
+//! ([`super::files::group`]). A change without a diff (past the size cap, a binary file, counts
+//! alone) renders as a 32 pt bordered counts card ([`super::files::counts_row`]), also separated
+//! by `CARD_GAP`.
 
 use opencode_kit::model::ToolStatus;
 use rune::{El, col};
@@ -34,8 +35,8 @@ fn payload(file: &Value) -> Value {
     json!({ "files": [{ "file": file["file"], "patch": file["patch"], "additions": count(&file["additions"]), "deletions": count(&file["deletions"]), "status": status }] })
 }
 
-/// Between two cards, and between a script's changes and the files edited beside them:
-/// `--timeline-gap-s` (`timeline-next.css`).
+/// Between a patch group and whatever is beside it, and between a script's changes and the files
+/// edited beside them: `--timeline-gap-s` (`timeline-next.css`).
 pub const CARD_GAP: f32 = 16.0;
 
 /// Where each script's Output row goes under `full_codemode` (`scriptOutputLayout`,
@@ -50,11 +51,10 @@ pub struct OutputPlacement<'a> {
     pub output_after: std::collections::HashMap<String, (&'a str, String)>,
 }
 
-/// A script's changes, `(msg, script, index, file)` in order. Rows of counts sit flush with each other;
-/// a card stands [`CARD_GAP`] from whatever is beside it, card or row, as any two items do (`timeline-next.css`'s
-/// `[data-script-change="patch"] + [data-script-change="patch"]`). When `output_after` names a
-/// script whose last change this is, its flat `Output` row follows `CARD_GAP` below it
-/// (`timeline-next.css:53`, `tool-renderer.tsx:1250-1256`).
+/// A script's changes, `(msg, script, index, file)` in order (`timeline-next/row.tsx:70-85`,
+/// `timeline-next.css:48-88`). Each entry in `metadata.files` renders as its own individual
+/// rounded card (diff accordion or 32 pt bordered counts card), separated by [`CARD_GAP`] (`16 pt`),
+/// without merging multiple edits to the same path across separate script steps.
 pub fn changes<S: TimelineHost>(
     s: &S,
     p: &Pal,
@@ -63,31 +63,32 @@ pub fn changes<S: TimelineHost>(
     output_after: &std::collections::HashMap<String, (&str, String)>,
 ) -> El {
     let mut out = col().key("script-changes").w_full();
-    // Whether the change above drew a card; `None` above the first.
-    let mut above: Option<bool> = None;
+    let mut has_above = false;
     for &(msg, script, index, file) in list {
         let id = change_id(msg, script, index);
-        let card = is_card(file);
-        let item = if card {
-            // Keyed by the change as reported, so the payload and its patch copy are built only
-            // when the card builds.
-            let probe = Call { id: &id, name: "patch", status: &ToolStatus::Completed, input: &Value::Null, metadata: file };
+        let item = if is_card(file) {
+            let probe = Call {
+                id: &id,
+                name: "patch",
+                status: &ToolStatus::Completed,
+                input: &Value::Null,
+                metadata: file,
+            };
             let drawn = super::cached(s, p, cx, &[probe], || {
                 let metadata = payload(file);
                 let call = Call { metadata: &metadata, ..probe };
-                super::file_group(s, p, cx, &[call])
+                super::files::group(s, p, cx, &[call])
             });
             col().key(format!("change-{id}")).w_full().child(drawn)
         } else {
             super::files::counts_row(s, p, cx, format!("change-{id}"), file)
         };
-        // Only two rows of counts in a row sit flush.
-        let gap = above.is_some_and(|a| a || card);
-        out = out.child(if gap { item.mt(CARD_GAP) } else { item });
-        above = Some(card);
+        // Both patch cards and 32 pt bordered counts cards separate by CARD_GAP (timeline-next.css:48-51).
+        out = out.child(if has_above { item.mt(CARD_GAP) } else { item });
+        has_above = true;
         if let Some((script_id, text)) = output_after.get(&id).filter(|(_, t)| !t.is_empty()) {
-            out = out.child(super::execute::output_row(s, p, cx.session, script_id, text, true).mt(CARD_GAP));
-            above = Some(true);
+            // `margin-top: calc(var(--timeline-gap-m) - var(--execute-line-trim))` (20 - 2 = 18 pt, `timeline-next.css:80`, `opencode#67434`).
+            out = out.child(super::execute::output_row(s, p, cx.session, script_id, text, true).mt(crate::timeline::rhythm::M - 2.0));
         }
     }
     out

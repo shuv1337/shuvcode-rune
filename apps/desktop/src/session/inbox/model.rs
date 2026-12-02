@@ -69,8 +69,8 @@ impl Entry<'_> {
 
 /// A root session of a server the window isn't checked out on, as of its last checkout.
 #[derive(Clone, Debug)]
-pub struct Row {
-    session: SessionInfo,
+pub(super) struct Row {
+    pub(super) session: SessionInfo,
     status: InboxStatus,
     since: Option<i64>,
     project: Option<Project>,
@@ -82,12 +82,10 @@ pub struct Row {
 /// The sidebar's groups, in their order (`inbox.tsx` `sections`).
 #[derive(Default)]
 pub struct Sections<'a> {
-    /// The open session when no group shows it (archived with Archived shut, or past Recent's
-    /// cap): unheaded, first.
+    /// The open session when no group shows it (past Recent's cap): unheaded, first.
     pub current: Vec<Entry<'a>>,
     pub needs: Vec<Entry<'a>>,
-    /// The pinned sessions in the pins' order, whatever their state, then the settled ones
-    /// newest first: an unread result keeps its place, so reading it doesn't move it.
+    /// Pinned sessions in pin order, then settled ones newest first.
     pub recent: Vec<Entry<'a>>,
     /// How many of `recent` are pinned: they lead it, and Show more doesn't count them.
     pub pinned: usize,
@@ -95,16 +93,23 @@ pub struct Sections<'a> {
     pub more: bool,
     /// On the shelf below the list, or a group between Recent and Archived (`workingPlacement`).
     pub working: Vec<Entry<'a>>,
-    /// Archived sessions, the last archived first: listed under a header that folds.
+    /// Selected session index in `working`, kept visible while collapsed (`opencode#66500`).
+    pub selected_working: Option<usize>,
+    /// Selected session index in `archived`, kept visible while collapsed (`opencode#67280`).
+    pub selected_archived: Option<usize>,
+    /// Archived sessions, newest archived first: listed under a header that folds.
     pub archived: Vec<Entry<'a>>,
 }
 
+fn peek_slice<'s, 'a>(items: &'s [Entry<'a>], expanded: bool, selected: Option<usize>) -> &'s [Entry<'a>] {
+    if expanded { items } else if let Some(at) = selected.filter(|&i| i < items.len()) { &items[at..=at] } else { &[] }
+}
+
 impl<'a> Sections<'a> {
-    /// The rows a person can reach, in the order they show under `ui`: Working after Archived
-    /// while it's the shelf, and neither's rows while it's shut.
+    /// Reachable rows under `ui`: collapsed Working (`#66500`) and Archived (`#67280`) peek their selected row.
     pub fn rows(&self, ui: crate::restore::InboxUi) -> Vec<&Entry<'a>> {
-        let working: &[Entry<'a>] = if ui.working_expanded { &self.working } else { &[] };
-        let archived: &[Entry<'a>] = if ui.archived_expanded { &self.archived } else { &[] };
+        let working = peek_slice(&self.working, ui.working_expanded, self.selected_working);
+        let archived = peek_slice(&self.archived, ui.archived_expanded, self.selected_archived);
         let list = self.current.iter().chain(&self.needs).chain(&self.recent);
         match ui.working_placement {
             crate::restore::WorkingPlacement::Shelf => list.chain(archived).chain(working).collect(),
@@ -229,7 +234,7 @@ impl App {
         // then goes back to Archived (`inbox.tsx` `sections`, opencode#66327).
         let mut needs: Vec<_> = rest.iter().filter(|e| e.waiting()).copied().collect();
         needs.sort_by_key(|e| e.since.unwrap_or(i64::MAX));
-        let mut settled: Vec<_> = active().filter(|e| matches!(e.status, InboxStatus::Done | InboxStatus::Failed | InboxStatus::Ready)).collect();
+        let mut settled: Vec<_> = active().filter(|e| matches!(e.status, InboxStatus::Done | InboxStatus::Failed | InboxStatus::Ready) && super::cutoff::passes(e.session, e.since, super::cutoff::for_server(self, e.server))).collect();
         settled.sort_by_key(|e| std::cmp::Reverse(e.since.unwrap_or(0)));
         let more = settled.len() > RECENT_LIMIT;
         if !expanded {
@@ -243,25 +248,27 @@ impl App {
             let start = |e: &Entry<'_>| working_since(e.session).unwrap_or(i64::MAX);
             start(a).cmp(&start(b)).then_with(|| a.session.id.cmp(&b.session.id))
         });
-        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.archived.is_some() && !e.waiting()).copied().collect();
+        let mut filed: Vec<_> = rest.iter().filter(|e| e.session.archived.is_some() && !e.waiting() && (self.inbox_selected(e) || super::cutoff::archived_passes(e.session, super::cutoff::for_server(self, e.server)))).copied().collect();
         filed.sort_by_key(|e| std::cmp::Reverse(e.session.archived.unwrap_or(0)));
-        let listed: &[Entry<'_>] = if archived { &filed } else { &[] };
+        let selected_archived = filed.iter().position(|e| self.inbox_selected(e));
+        let listed = peek_slice(&filed, archived, selected_archived);
         let shown = |e: &Entry<'_>| [&needs[..], &recent[..], &working[..], listed].iter().any(|g| g.iter().any(|x| x.server == e.server && x.session.id == e.session.id));
+        let selected_working = working.iter().position(|e| self.inbox_selected(e));
         let current = list.iter().find(|e| self.inbox_selected(e)).filter(|e| !shown(e)).copied().into_iter().collect();
-        Sections { current, needs, recent, pinned, more, working, archived: filed }
+        Sections { current, needs, recent, pinned, more, working, selected_working, selected_archived, archived: filed }
     }
 
     /// The Working shelf opens or shuts (`workingExpanded`).
-    pub fn toggle_inbox_working(&mut self) { let w = &mut self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.working_expanded; *w = !*w; }
+    pub fn toggle_inbox_working(&mut self) { let w = &mut self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.working_expanded; *w = !*w; self.record_inbox_shown(); }
 
     /// Archived opens or shuts (`archivedExpanded`).
-    pub fn toggle_inbox_archived(&mut self) { let a = &mut self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.archived_expanded; *a = !*a; }
+    pub fn toggle_inbox_archived(&mut self) { let a = &mut self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.archived_expanded; *a = !*a; self.record_inbox_shown(); }
 
     /// Working sessions go to the shelf or into the list (`workingPlacement`).
-    pub fn place_inbox_working(&mut self, at: crate::restore::WorkingPlacement) { self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.working_placement = at; }
+    pub fn place_inbox_working(&mut self, at: crate::restore::WorkingPlacement) { self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.working_placement = at; self.record_inbox_shown(); }
 
     /// Show more / Show less under Recent (`recentExpanded`).
-    pub fn toggle_inbox_recent(&mut self) { let r = &mut self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.recent_expanded; *r = !*r; }
+    pub fn toggle_inbox_recent(&mut self) { let r = &mut self.kernel.slots.get_mut(&crate::restore::RESTORE).inbox.recent_expanded; *r = !*r; self.record_inbox_shown(); }
 
     /// The server and session the inbox row `key` names (`Entry::key`): a session of the server
     /// the window works against when no row of another server has that key.
@@ -274,17 +281,19 @@ impl App {
         found.unwrap_or_else(|| (here.clone(), key.to_owned()))
     }
 
-    /// An inbox row opens its session, as a tab (`inbox.open`), on its server.
+    /// An inbox row opens its session on its server; outside the Inbox layout it also adds a tab
+    /// (`packages/app/src/shell/titlebar/inbox-model.ts:407-409`, `opencode#66496`).
     pub fn open_inbox_session(&mut self, key: &str, tx: &mut Tx) {
         let (server, id) = self.inbox_target(key);
         let (title, dir) = self.sidebar_inbox.servers.iter().find(|(k, _)| *k == server).and_then(|(_, rows)| rows.iter().find(|r| r.session.id == id)).map(|r| (r.session.title.clone(), r.session.directory.clone())).unwrap_or_default();
         crate::servers::runtime::switch(self, &server);
-        if !self.tabs.iter().any(|t| t.is(&server, &id) && !t.is_draft()) {
+        if self.tab_layout() != crate::layout_state::TabLayout::Inbox && !self.tabs.iter().any(|t| t.is(&server, &id) && !t.is_draft()) {
             let (title, dir) = self.session(&id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id)).map_or((title, dir), |s| (s.title.clone(), s.directory.clone()));
             self.tabs.push(crate::tabs::Tab::session(id.clone(), title, dir).on(server));
             self.save_tabs();
         }
         self.open(&id, tx);
+        self.record_inbox_shown();
     }
 
     /// Runs `f` on the server of inbox row `key`, with its session's id.
@@ -297,22 +306,50 @@ impl App {
     /// the list and its tabs at once; a refusal puts it back (`archive_moves`).
     pub fn archive_session(&mut self, id: &str, tx: &mut Tx) {
         let now = *self.now_ms;
+        let here = crate::servers::runtime::active(self).clone();
+        // Capture the pre-archive inbox row order before marking the session archived (`opencode#66558`).
+        self.record_inbox_shown();
+        let gone_key = crate::tabs::session_uid(&here, id);
+        let archive_current = self.nav_current().as_deref() == Some(gone_key.as_str());
         let Some(info) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         info.archived = Some(now);
         let info = info.clone();
         self.inbox_file(info);
-        let here = crate::servers::runtime::active(self).clone();
         let tab = self.tabs.iter().find(|t| t.is(&here, id) && !t.is_draft()).map(crate::tabs::Tab::uid);
         let was = match &tab {
             None => super::moves::TabWas::Absent,
             Some(uid) if self.current_tab().as_deref() == Some(uid.as_str()) => super::moves::TabWas::Shown,
             Some(_) => super::moves::TabWas::Behind,
         };
+        let successor = archive_current
+            .then(|| self.pick_inbox_successor(&here, &[id.to_owned()]))
+            .flatten();
+        let has_successor = successor.is_some();
+        if let Some(next) = successor {
+            // Open the successor before closing the archived tab (`opencode#66558`).
+            self.open_inbox_session(&next, tx);
+        }
         if let Some(uid) = &tab {
             self.close_tab(uid, tx);
+        } else {
+            if archive_current && !has_successor {
+                self.go_home(tx);
+            }
+            let routed_family = matches!(&*self.route, Route::Session { id: rid, .. }
+                if rid == id
+                    || self.ancestors(rid).any(|a| a == id)
+                    || self.ancestors(id).any(|a| a == rid.as_str())
+            );
+            if !routed_family {
+                self.hibernate_browser_tabs_for_session(id);
+            }
         }
-        let sent = self.write(opencode_kit::client::Write::Archive(id.to_owned()));
-        self.archive_move_sent(id, super::moves::Was::Listed { tab: was }, sent, tx);
+        let sent = crate::servers::runtime::with_server(self, &here, |s| {
+            let sent = s.write(opencode_kit::client::Write::Archive(id.to_owned()));
+            s.archive_move_sent(id, super::moves::Was::Listed { tab: was }, sent, tx);
+            sent
+        })
+        .unwrap_or(false);
         if sent {
             // Beyond Desktop: the toast offers it back, tab and all.
             crate::undo::offer(self, opencode_i18n::t!("rune.undo.sessionArchived"), crate::undo::Undoable::Archived { server: here, session: id.to_owned() });
@@ -323,9 +360,9 @@ impl App {
     /// next read, and the inbox keeps listing it (`inbox-model.ts` `move`).
     pub(crate) fn inbox_file(&mut self, info: SessionInfo) {
         let here = crate::servers::runtime::active(self).clone();
+        self.hide_home_project_sessions(&here, std::slice::from_ref(&info.id));
         let filed = &mut self.sidebar_inbox.archives.entry(here).or_default().list;
-        filed.retain(|a| a.id != info.id);
-        filed.insert(0, info);
+        filed.retain(|a| a.id != info.id); filed.insert(0, info);
     }
 
     /// Unarchive (`inbox.unarchive`): beyond Desktop, which waits for the server, it comes back
@@ -349,6 +386,7 @@ impl App {
             Some(info) => info.archived = None,
             None => self.sessions.extend(filed.map(|info| SessionInfo { archived: None, ..info })),
         }
+        self.invalidate_home_project_sessions(&here);
     }
 }
 
@@ -363,6 +401,7 @@ pub struct SidebarInbox {
     pub height: f32,
     /// The age labels' last tick: seconds while something works, minutes otherwise.
     tick: i64,
+    tick_wake: std::cell::Cell<TickWake>,
     /// Each server's newest archived root sessions (its session list leaves them out), read
     /// while the window works against it.
     pub(crate) archives: HashMap<ServerKey, Archive>,
@@ -371,7 +410,7 @@ pub struct SidebarInbox {
     pub branches: Branches,
     /// The root sessions of each server the window isn't checked out on, in listing order, as of
     /// its last checkout (`snap`).
-    servers: Vec<(ServerKey, Vec<Row>)>,
+    pub(super) servers: Vec<(ServerKey, Vec<Row>)>,
     /// Another server's rows changed since the inbox last drew.
     pub(crate) redraw: bool,
     /// The first load, which shows Desktop's loader in the inbox's place.
@@ -380,12 +419,17 @@ pub struct SidebarInbox {
     /// to the branch reads.
     pub(crate) order: crate::inbox_order::Kept,
     enqueued: u64,
-    /// A row Home or End scrolled to, focused once the scroll has built it (`view::inbox`).
-    pub(crate) focus_next: Option<String>,
+    /// A row scrolled to, focused once the scroll has built it (`view::inbox`).
+    pub(crate) focus_next: Option<(String, bool)>,
+    /// Last visible inbox order for the open non-archived session (`inbox.tsx:214`, `opencode#66558`).
+    pub(crate) shown: Option<(String, Vec<String>)>,
+    /// Focus-rescue state machine (`focus-rescue.tsx`, `opencode#65690`, `opencode#66547`).
+    pub(crate) focus: super::focus::FocusRescue,
 }
 
-/// The longest the inbox hides behind its loader on first open, so a stalled server can't hide
-/// it for good (`INBOX_SETTLE_TIMEOUT_MS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum TickWake { #[default] Idle, Armed { due_ms: i64, due_clock: f64 } }
+
 const SETTLE_TIMEOUT_MS: i64 = 10_000;
 
 /// Whether the reveal timer (`SETTLE_TIMEOUT_MS`) has started (`timerArmed` in `inbox-settle-machine.ts`).
@@ -560,6 +604,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         Vec::new()
     };
     if s.tab_layout() != TabLayout::Inbox {
+        rune::Tracked::untracked(&s.sidebar_inbox).tick_wake.set(TickWake::Idle);
         if draft_dir.is_none() && hovered.is_none() && revealed.is_empty() {
             return false;
         }
@@ -573,16 +618,17 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // person shows in Needs attention rather than Working (`inbox-settle-machine`).
     // Read first: writing the inbox's state every poll would build the sidebar again each frame.
     if s.sidebar_inbox.focus_next.is_some()
-        && let Some(key) = s.sidebar_inbox.focus_next.take()
+        && let Some((key, ring)) = s.sidebar_inbox.focus_next.take()
     {
-        tx.focus(key, true);
+        tx.focus(key, ring);
     }
-    let mut changed = settle_now(s, tx);
+    let mut changed = super::cutoff::reconcile_app(s) | settle_now(s, tx);
     if s.sidebar_inbox.redraw {
         s.sidebar_inbox.redraw = false;
         changed = true;
     }
     changed |= load_archived(s, now, tx);
+    s.record_inbox_shown();
     let order = s.inbox_order();
     let working = order.rows.iter().any(|r| r.working);
     // The rows' folders go to the branch reads once per reading of the rows, not every poll.
@@ -598,7 +644,13 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         s.sidebar_inbox.tick = tick;
         changed = true;
     }
-    tx.wake_after(Duration::from_millis((step - s.now_ms.rem_euclid(step)).max(1) as u64));
+    let next_due_ms = (tick + 1) * step;
+    let wake_cell = &rune::Tracked::untracked(&s.sidebar_inbox).tick_wake;
+    if !matches!(wake_cell.get(), TickWake::Armed { due_ms, due_clock } if due_clock > now + 1e-6 && due_ms <= next_due_ms) {
+        let wait_ms = (next_due_ms - *s.now_ms).max(1) as u64;
+        wake_cell.set(TickWake::Armed { due_ms: next_due_ms, due_clock: now + wait_ms as f64 / 1000.0 });
+        tx.wake_after(Duration::from_millis(wait_ms));
+    }
     let server = crate::servers::runtime::active(s).clone();
     s.sidebar_inbox.branches.enqueue_draft(&server, draft_dir);
     s.sidebar_inbox.branches.observe(&server, dirs.into_iter().chain(hovered).chain(revealed));

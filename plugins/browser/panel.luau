@@ -429,14 +429,32 @@ local function marked(content: string, query: string, color: string, extra: { [s
     return ui.row(props :: any, items)
 end
 
-function panel.row(view: View, key: string, visit: history.Visit, query: string, width: number, suggestion: boolean, selected: boolean, open: () -> ()): ui.Node
+export type RowOpts = {
+    detail: string?,
+    fallbackIcon: string?,
+    leadingIcon: ui.Node?,
+}
+
+function panel.row(view: View, key: string, visit: history.Visit, query: string, width: number, suggestion: boolean, selected: boolean, open: () -> (), opts: RowOpts?): ui.Node
     local textW = math.max(0, width - 16 - 16 - 8)
+    local detail = if opts and opts.detail ~= nil then opts.detail else history.bare(visit.url)
+    local fallback = if opts and opts.fallbackIcon ~= nil and opts.fallbackIcon ~= "" then opts.fallbackIcon else "outline-globe"
     local items: { ui.Node } = {}
     if visit.title ~= "" then
         table.insert(items, marked(visit.title, query, "text-chrome", { maxW = textW * 0.6, truncate = true, shrink = true, minW = 0 }))
         table.insert(items, text("-", "text-chrome"))
     end
-    table.insert(items, marked(history.bare(visit.url), query, if suggestion then "text-chrome" else "text-muted", { grow = 1, truncate = true, shrink = true, minW = 0 }))
+    table.insert(items, marked(detail, query, if suggestion then "text-chrome" else "text-muted", { grow = 1, truncate = true, shrink = true, minW = 0 }))
+    local glyph: ui.Node
+    if opts and opts.leadingIcon ~= nil then
+        glyph = opts.leadingIcon
+    elseif visit.icon ~= nil and visit.icon ~= "" then
+        glyph = ui.image({ src = visit.icon, w = 16, h = 16 }, {
+            ui.icon(fallback, { size = 16, color = "icon-weak" }),
+        })
+    else
+        glyph = ui.icon(fallback, { size = 16, color = "icon-weak" })
+    end
     return ui.row({
         key = key,
         dir = "ltr",
@@ -455,11 +473,7 @@ function panel.row(view: View, key: string, visit: history.Visit, query: string,
             open()
         end),
     }, {
-        if visit.icon ~= nil and visit.icon ~= ""
-            then ui.image({ src = visit.icon, w = 16, h = 16 }, {
-                ui.icon("outline-globe", { size = 16, color = "icon-weak" }),
-            })
-            else ui.icon("outline-globe", { size = 16, color = "icon-weak" }),
+        glyph,
         ui.row({ grow = 1, shrink = true, minW = 0, gap = 4, align = "center" }, items),
     })
 end
@@ -838,6 +852,213 @@ function panel.render(env: Env, view: View, props: PanelProps): ui.Node
         table.insert(items, list)
     end
     return ui.col({ key = "browser-pane", w = "full", h = "full", minW = 0, fill = "bg-base", clip = true }, items)
+end
+
+-- Browser address bar at the top of the side panel's New tab view (`packages/gui-plugins/src/browser/new-tab.tsx`, opencode#66818).
+function panel.newTabBar(
+    env: Env,
+    view: View,
+    width: number,
+    onEdit: () -> (),
+    onFocus: () -> (),
+    onGo: (url: string) -> (),
+    onForget: (url: string) -> ()
+): ui.Node
+    local barState = address.view(env.state(), address.NEW_TAB_ID, address.BLANK_EPOCH, env.visits())
+    local rightW = 2 * 28 + 4
+    local fieldW = math.max(40, width - 24 - 92 - 8 - 8 - rightW)
+    local fieldItems: { ui.Node } = {}
+    local chosen = barState.chosen
+    if barState.editing and chosen ~= nil and chosen.type == "search" then
+        table.insert(fieldItems, ui.icon("magnifying-glass", { size = 16, color = "icon-weak" }))
+    elseif barState.editing and chosen ~= nil and chosen.type == "page" and chosen.page.icon ~= nil and chosen.page.icon ~= "" then
+        table.insert(fieldItems, ui.image({ src = chosen.page.icon, w = 16, h = 16 }, {
+            ui.icon("outline-globe", { size = 16, color = "icon-weak" }),
+        }))
+    else
+        table.insert(fieldItems, ui.icon("outline-globe", { size = 16, color = "icon-weak" }))
+    end
+    local body: { ui.Node } = {}
+    if barState.editing then
+        table.insert(body, ui.field({
+            key = "browser-address-input",
+            editor = env.editor,
+            variant = "bare",
+            dir = "ltr",
+            placeholder = env.I18n:T("address.search"),
+            keys = { "ArrowUp", "ArrowDown", "Tab", "Shift+Tab", "Escape", "Shift+Delete", "Shift+Backspace" },
+            label = env.I18n:T("address.label"),
+            grow = 1,
+        }))
+    elseif barState.field ~= "" then
+        table.insert(body, display(barState.field, math.max(16, fieldW - 44)))
+    else
+        table.insert(body, text(env.I18n:T("address.search"), "text-faint", { truncate = true, shrink = true, minW = 0 }))
+    end
+    table.insert(fieldItems, ui.box({ key = "browser-address-text", grow = 1, shrink = true, minW = 0, h = "full", clip = true, align = "center" }, {
+        ui.row({ w = "full", h = "full", clip = true, align = "center" }, body),
+    }))
+    local addrField = ui.row({
+        key = "browser-address",
+        cursor = "text",
+        dir = "ltr",
+        grow = 1,
+        shrink = true,
+        minW = 0,
+        h = 28,
+        pl = 8,
+        pr = 8,
+        gap = 6,
+        radius = 6,
+        align = "center",
+        fill = "surface-1",
+        hover = if barState.editing then nil else "surface-2",
+        hoverTransition = "instant",
+        border = if barState.editing then "border-focus" else nil,
+        borderWidth = if barState.editing then 1 else nil,
+        onPress = view:Handler(function()
+            if barState.editing then
+                onFocus()
+            else
+                onEdit()
+            end
+        end),
+    }, fieldItems)
+    local noop = function() end
+    local children: { ui.Node } = {
+        ui.row({ key = "browser-bar", w = "full", h = 43, pt = 1, px = 12, gap = 8, align = "center", fill = "bg-base" }, {
+            ui.row({ align = "center", gap = 4 }, {
+                large(view, "browser-back", "outline-arrow-left", env.I18n:T("common.goBack"), false, noop),
+                large(view, "browser-forward", "outline-arrow-right", env.I18n:T("common.goForward"), false, noop),
+                large(view, "browser-reload", "outline-rotate-clockwise", env.I18n:T("action.reload"), false, noop, { keybind = "browser.reload" }),
+            }),
+            addrField,
+            ui.row({ align = "center", gap = 4 }, {
+                large(view, "browser-inspect", "select-element", env.I18n:T("inspect"), false, noop, { keybind = "browser.inspect" }),
+                large(view, "browser-options", "outline-dots", env.I18n:T("options"), false, noop),
+            }),
+        }),
+        ui.col({ w = "full", h = 1, fill = "border-weak" }),
+    }
+    if barState.listed then
+        local sRows: { ui.Node } = {}
+        local proxyEnv: Env = table.clone(env)
+        proxyEnv.act = function(what: string, _tab: BrowserTab?, arg: any?)
+            if what == "go" then
+                onGo(arg :: string)
+            elseif what == "forget" then
+                onForget(arg :: string)
+            end
+        end
+        for n, r in barState.rows do
+            table.insert(sRows, omniboxRow(proxyEnv, view, nil :: any, n, r, barState.query, fieldW, n == barState.active))
+        end
+        table.insert(children, ui.col({
+            key = "browser-suggestions",
+            role = "list",
+            label = env.I18n:T("address.suggestions"),
+            pin = { left = 12 + 92 + 8 - 8, top = 8 + 28 + 4 },
+            w = fieldW + 16,
+            pad = 8,
+            radius = 12,
+            fill = "bg-base",
+            shadow = "floating",
+        }, sRows))
+    end
+    return ui.col({ key = "browser-bar-frame", w = "full" }, children)
+end
+
+local function prStatusIcon(status: string): ui.Node?
+    if status == "open" then
+        return ui.icon("pr-open", { size = 16, color = "status-success" })
+    elseif status == "draft" then
+        return ui.icon("pr-draft", { size = 16, color = "icon-weak" })
+    elseif status == "merged" then
+        return ui.icon("pr-merged", { size = 16, color = "avatar-purple" })
+    elseif status == "closed" then
+        return ui.icon("pr-closed", { size = 16, color = "status-danger" })
+    end
+    return nil
+end
+
+-- Links from the current session and recent browser pages below the side panel's New tab launchers
+-- (`new-tab.tsx:71-174`, opencode#66818, opencode#67580).
+function panel.newTabRecent(env: Env, view: View, sid: string?, width: number, onOpen: (url: string) -> ()): ui.Node?
+    local list = env.visits()
+    local browserAny: any = env.Browser
+    local fromSession: { any } = if sid ~= nil and sid ~= "" and type(browserAny.SessionLinks) == "function"
+        then browserAny:SessionLinks(sid, list)
+        else {}
+    local seen: { [string]: boolean } = {}
+    for _, item in fromSession do
+        if type(item.key) == "string" then
+            seen[item.key] = true
+        end
+    end
+    local recent: { history.Visit } = {}
+    for _, visit in list do
+        local key = if type(browserAny.SessionLinkKey) == "function"
+            then browserAny:SessionLinkKey(visit.url)
+            else visit.url
+        if not seen[key] then
+            table.insert(recent, visit)
+            if #recent >= address.SUGGESTIONS then
+                break
+            end
+        end
+    end
+    if #fromSession == 0 and #recent == 0 then
+        return nil
+    end
+    local listW = math.max(120, math.min(560, width - 48))
+    local sections: { ui.Node } = {}
+    if #fromSession > 0 then
+        local sessionRows: { ui.Node } = {
+            ui.box({ px = 8, pb = 4 }, {
+                ui.text(env.I18n:T("home.session"), { size = 13, weight = "regular", lineHeight = 16, color = "text-muted" }),
+            }),
+        }
+        for n, item in fromSession do
+            local leading: ui.Node? = nil
+            if type(item.prStatus) == "string" then
+                leading = prStatusIcon(item.prStatus)
+            elseif item.kind == "console" and (item.icon == nil or item.icon == "") then
+                leading = ui.icon("console-logo", { size = 16 })
+            end
+            local title = if type(item.prTitle) == "string" and item.prTitle ~= "" then item.prTitle else (item.title or "")
+            local visit: history.Visit = {
+                url = item.url,
+                title = title,
+                icon = if type(item.icon) == "string" and item.icon ~= "" then item.icon else nil,
+                lastVisited = 0,
+            }
+            table.insert(sessionRows, panel.row(view, `browser-new-tab-session-{n}`, visit, "", listW, false, false, function()
+                onOpen(item.url)
+            end, {
+                detail = item.detail,
+                fallbackIcon = item.fallbackIcon,
+                leadingIcon = leading,
+            }))
+        end
+        table.insert(sections, ui.col({ key = "browser-new-tab-session", w = "full", pt = 12, gap = 4 }, sessionRows))
+    end
+    if #recent > 0 then
+        local recentRows: { ui.Node } = {
+            ui.box({ px = 8, pb = 4 }, {
+                ui.text(env.I18n:T("home.recent"), { size = 13, weight = "regular", lineHeight = 16, color = "text-muted" }),
+            }),
+        }
+        for n, visit in recent do
+            table.insert(recentRows, panel.row(view, `browser-new-tab-recent-{n}`, visit, "", listW, false, false, function()
+                onOpen(visit.url)
+            end))
+        end
+        table.insert(sections, ui.col({ key = "browser-new-tab-recent", w = "full", pt = 12, gap = 4 }, recentRows))
+    end
+    if #sections == 1 then
+        return sections[1]
+    end
+    return ui.col({ key = "browser-new-tab-lists", w = "full", gap = 12 }, sections)
 end
 
 return panel

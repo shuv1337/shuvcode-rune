@@ -47,7 +47,10 @@ pub struct Retry {
 impl Retry {
     pub fn parse(v: &Value) -> Option<Retry> {
         let attempt = v["attempt"].as_u64()? as u32;
-        Some(Retry { attempt, at: v["at"].as_i64().unwrap_or(0), message: s(&v["error"]["message"]) })
+        // JSON numbers from a JavaScript clock can carry a fraction (`Date.now() + delay` in
+        // floating point): read either, or the countdown never ticks.
+        let at = v["at"].as_i64().or_else(|| v["at"].as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)).unwrap_or(0);
+        Some(Retry { attempt, at, message: s(&v["error"]["message"]) })
     }
 }
 
@@ -62,7 +65,7 @@ pub enum NoticeKind {
     Agent { agent: String, previous: Option<String> },
     Model { model: ModelRef, previous: Option<ModelRef> },
     /// The session's working directory changed.
-    Moved { directory: String },
+    Moved { directory: String, previous: Option<String> },
     /// Instruction files changed, by their sources.
     Instructions { sources: Vec<String> },
     Restart,
@@ -177,7 +180,10 @@ fn kind(ty: &str, m: &Value) -> Option<NoticeKind> {
         "idle" => NoticeKind::Idle,
         "agent-switched" => NoticeKind::Agent { agent: s(&m["agent"]), previous: m["previous"].as_str().map(str::to_owned) },
         "model-switched" => NoticeKind::Model { model: ModelRef::parse(&m["model"]), previous: model_ref(&m["previous"]) },
-        "location-switched" => NoticeKind::Moved { directory: s(&m["location"]["directory"]) },
+        "location-switched" => NoticeKind::Moved {
+            directory: s(&m["location"]["directory"]),
+            previous: m["previous"]["location"]["directory"].as_str().map(str::to_owned),
+        },
         "system" => {
             let sources: Vec<String> = m["metadata"]["instructionSources"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_owned)).collect();
             if m["metadata"]["notice"] == "instructions" && !sources.is_empty() {

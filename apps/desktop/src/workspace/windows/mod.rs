@@ -94,6 +94,8 @@ struct Open {
     life: life::Life,
     /// When it last came to the front (`FOCUSES`): of windows under one point, the latest is on top.
     focused: u64,
+    /// Whether this window currently holds OS focus (`on_focus`).
+    has_focus: bool,
     /// False between `register` and this window's first `sync_shown` (`servers::runtime::leave`):
     /// while unreported, another window's `App::rest` treats this window as showing everything so
     /// shared transcripts and user-message metadata are never evicted in the startup gap.
@@ -174,7 +176,7 @@ pub fn register(id: &str, handle: WindowHandle, app: AppHandle<App>, life: life:
     OPEN.with(|o| {
         let mut o = o.borrow_mut();
         o.retain(|w| w.id != id);
-        o.push(Open { id: id.to_owned(), handle, app, strip: None, life, focused: 0, reported: false, shown_stamp: 0, shown: Vec::new(), pages: Vec::new() });
+        o.push(Open { id: id.to_owned(), handle, app, strip: None, life, focused: 0, has_focus: false, reported: false, shown_stamp: 0, shown: Vec::new(), pages: Vec::new() });
     });
     focused(id);
 }
@@ -252,6 +254,41 @@ pub fn focused(id: &str) {
     OPEN.with(|o| o.borrow_mut().iter_mut().filter(|w| w.id == id).for_each(|w| w.focused = n));
 }
 
+/// Records whether window `id` currently holds OS focus (`on_focus`).
+pub fn set_focused(id: &str, has_focus: bool) {
+    if has_focus {
+        focused(id);
+    }
+    OPEN.with(|o| o.borrow_mut().iter_mut().filter(|w| w.id == id).for_each(|w| w.has_focus = has_focus));
+}
+
+/// Whether any live window of this process currently holds OS focus (from `on_focus`).
+pub fn any_focused() -> bool {
+    OPEN.with(|o| o.borrow().iter().any(|w| w.life != life::Life::Kept && w.has_focus))
+}
+
+/// Whether any window of the app currently holds OS focus.
+///
+/// On macOS and Windows, `rune_notify::app_focused()` asks the OS directly. On Linux,
+/// `rune_notify::app_focused()` always returns `false` because Wayland has no process-wide
+/// foreground query, so we read the focus state tracked from each window's `on_focus` events.
+pub(crate) fn app_focused(s: &App) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        (!s.window.hidden && s.window.focused) || any_focused()
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    {
+        let _ = s;
+        rune_notify::app_focused()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+        false
+    }
+}
+
 /// Steps window `id`'s life (`life::Life`); the list saved for the next launch follows.
 /// Returns what the window does itself (keeping its frame).
 pub fn life(id: &str, event: life::LifeEvent) -> life::LifeEffect {
@@ -279,6 +316,43 @@ pub fn life(id: &str, event: life::LifeEvent) -> life::LifeEffect {
 /// quit follows).
 fn saved_ids() -> Vec<String> {
     OPEN.with(|o| o.borrow().iter().filter(|w| w.life.listed()).map(|w| w.id.clone()).collect())
+}
+
+/// Number of currently open main host windows (`App:HostWindowCount`).
+pub fn host_window_count() -> usize {
+    OPEN.with(|o| o.borrow().iter().filter(|w| w.life.saved()).count())
+}
+
+/// Wakes every currently open host window so process-wide plugin updates (dock badge,
+/// `App.HostWindowClosed`, `Workspace.Removed`) apply promptly.
+pub fn wake_all_windows() {
+    let apps: Vec<AppHandle<App>> = OPEN.with(|o| o.borrow().iter().map(|w| w.app.clone()).collect());
+    for app in apps {
+        app.wake();
+    }
+}
+
+/// Syncs `settings.scheme` and the native window color scheme across every other open host window.
+pub fn sync_color_scheme(exclude_id: &str, scheme: crate::settings::Scheme) {
+    let color_scheme = scheme.color_scheme();
+    let others: Vec<AppHandle<App>> = OPEN.with(|o| {
+        o.borrow()
+            .iter()
+            .filter(|w| w.id != exclude_id && w.life != life::Life::Kept)
+            .map(|w| w.app.clone())
+            .collect()
+    });
+    for app in others {
+        app.update_if(move |s, tx| {
+            if s.settings.scheme == scheme {
+                return false;
+            }
+            s.settings.scheme = scheme;
+            tx.set_color_scheme(color_scheme);
+            tx.instant();
+            true
+        });
+    }
 }
 
 /// Window `id`'s native handle, while it's open (a kept window has closed: its frame was saved
@@ -344,6 +418,12 @@ impl App {
     fn window_frame(&mut self) -> Option<store::Frame> {
         let p = handle(&self.window.id)?.placement()?;
         self.set_browser_window_minimized(p.minimized);
+        if crate::plugin_host::services::app_meta::step_visibility(
+            self,
+            crate::plugin_host::services::app_meta::VisibilityEvent::Minimized(p.minimized),
+        ) {
+            crate::plugin_host::bump();
+        }
         let (next, frame) = self.window.placement.step(p);
         if self.window.placement != next {
             self.window.placement = next;
@@ -359,9 +439,12 @@ impl App {
         if id.is_empty() {
             return;
         }
+        self.window.focused = false;
+        set_focused(&id, false);
         let frame = self.window_frame();
         if !self.persists() {
             OPEN.with(|o| o.borrow_mut().retain(|w| w.id != id));
+            crate::plugin_host::on_host_window_closed(host_window_count());
             return;
         }
         let last = OPEN.with(|o| !o.borrow().iter().any(|w| w.id != id && w.life.saved()));
@@ -372,6 +455,7 @@ impl App {
         }
         let effect = life(&id, life::LifeEvent::Closing { keep: rune::quitting() || last });
         life(&id, life::LifeEvent::Closed);
+        crate::plugin_host::on_host_window_closed(host_window_count());
         if effect != life::LifeEffect::Keep {
             return;
         }

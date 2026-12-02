@@ -79,15 +79,14 @@ impl Server {
     }
 }
 pub use upload::UploadError;
-pub use wire::{Incoming, Request, Ticket, TicketKind, Write};
+pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
 pub use worker::{connect, connect_with_idle};
 
 // shuv1337 fork: Shuvcode's default service port is 0x1337 (4919).
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4919";
 
-/// The server to use when no `--server` was passed: `OPENCODE_SERVER_URL` when set (a Mac that
-/// reaches another Mac's server through a tunnel sets it with `launchctl setenv`, so opening the
-/// app from Spotlight or a launcher still finds it), else [`DEFAULT_SERVER`].
+/// The server to use when no `--server` was passed: `OPENCODE_SERVER_URL` when set (on macOS,
+/// `launchctl setenv` makes it visible to Spotlight and launchers), else [`DEFAULT_SERVER`].
 pub fn default_server() -> String {
     // Public standalone client API; opencode-kit has no app config.rs layer.
     #[allow(clippy::disallowed_methods)]
@@ -440,7 +439,7 @@ impl Server {
     /// default.
     pub fn switch_model(&self, session: &str, m: &model::ModelRef) -> Result<(), WireError> {
         let mut v = serde_json::json!({ "id": m.id, "providerID": m.provider });
-        if !m.variant.is_empty() {
+        if !m.variant.is_empty() && m.variant != "default" {
             v["variant"] = m.variant.clone().into();
         }
         self.write("POST", &format!("/api/session/{session}/model"), Some(serde_json::json!({ "model": v }))).map(|_| ())
@@ -515,7 +514,7 @@ impl Server {
         }
         if let Some(m) = model {
             body["model"] = serde_json::json!({ "id": m.id, "providerID": m.provider });
-            if !m.variant.is_empty() {
+            if !m.variant.is_empty() && m.variant != "default" {
                 body["model"]["variant"] = m.variant.clone().into();
             }
         }
@@ -543,7 +542,7 @@ impl Server {
             Err(e) => {
                 // A lost reply may be the only missing part of a successful first turn.
                 // Deleting the session then destroys both the message and its receipt.
-                if created.is_ok() && matches!(e.kind, WireKind::Status { status, .. } if (400..500).contains(&status) && ![408, 409, 425, 429].contains(&status)) {
+                if created.is_ok() && (e.is_skill_load_error() || matches!(e.kind, WireKind::Status { status, .. } if (400..500).contains(&status) && ![408, 409, 425, 429].contains(&status))) {
                     self.delete_session(id).ok();
                 }
                 Err(e)
@@ -597,8 +596,6 @@ impl Server {
     pub fn projects(&self) -> Result<Vec<model::Project>, WireError> {
         self.get("/api/project").map(|v| model::parse_projects(&v))
     }
-
-
 
     /// Every direct subagent session of `session`, newest first, in pages of 200 (Desktop's
     /// `listChildren`).
@@ -690,18 +687,19 @@ impl Server {
         out
     }
 
-    /// Reads `stream` as `epoch` until it ends or goes silent for `stream.idle`; drives `state`
-    /// through its `server.connected` handshake and frames. Only once `server.connected` arrives
-    /// does it enter `Open`, so a stream a captive portal answers (a redirect, a web page) is a
-    /// failure, not a reconnect. A stream replaced after a network change or a wake
-    /// (`streams::verify`) ends quietly, sending nothing more; `stream.heard()` is told of every
-    /// line, heartbeats included.
+    /// Reads `stream` as `epoch` (`packages/client/src/solid/connection.ts`): 2 s connect/header
+    /// timeout, `stream.idle` (45 s) read timeout, gated on `server.connected`.
     #[cfg(not(target_arch = "wasm32"))]
     fn events(&self, stream: &streams::Stream, epoch: u64, state: &mut worker::StreamState) -> Result<(), WireError> {
         use crate::wire_error::{read_failure, transport};
         use worker::{Handshake, StreamEffect, StreamEvent, stream_step};
         let down = |kind: WireKind| WireError::new("GET", "/api/event", kind);
-        let config = net_trust::agent_config_for(&self.base).timeout_per_read(Some(stream.idle)).http_status_as_error(false).max_redirects(0);
+        let config = net_trust::agent_config_for(&self.base)
+            .timeout_resolve(Some(worker::CONNECT_TIMEOUT))
+            .timeout_connect(Some(worker::CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(worker::CONNECT_TIMEOUT))
+            .timeout_per_read(Some(stream.idle))
+            .http_status_as_error(false).max_redirects(0);
         let agent: ureq::Agent = if http::loopback(&self.base) { config.proxy(None) } else { config }.build().into();
         let mut req = agent.get(format!("{}/api/event", self.base)).header("Accept", "text/event-stream");
         if let Some(a) = &self.auth {
@@ -739,7 +737,7 @@ impl Server {
             let connected = matches!(&event, Incoming::Event { ty, .. } if ty == "server.connected");
             let mut pending_frame = Some(event);
             let mut delivered = false;
-            for effect in stream_step(state, StreamEvent::Frame { connected }) {
+            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
                 match effect {
                     StreamEffect::DeliverHandshake(h) => {
                         let msg = match h {
@@ -783,18 +781,20 @@ fn event_line(line: &str) -> Option<Incoming> {
         return None;
     }
     let mut data = v["data"].take();
-    // A compaction message, and a notice's, takes its id from the event that started it.
-    if (ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty))
-        && let Some(id) = v["id"].as_str()
-    {
-        data["eventID"] = id.into();
+    // Compaction and notice events keep `eventID`; execution events use `executionEventID` for sound dedup.
+    if let Some(id) = v["id"].as_str() {
+        if ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty) { data["eventID"] = id.into(); }
+        else if ty.starts_with("session.execution.") { data["executionEventID"] = id.into(); }
     }
-    // When a request was asked, for the inbox's waiting age; and a branch change's folder.
-    if ty.starts_with("session.execution.") || matches!(ty.as_str(), "permission.asked" | "form.created" | "session.archived") {
+    // When a request was asked, for the inbox's waiting age.
+    if ty.starts_with("session.execution.") || matches!(ty.as_str(), "session.created" | "permission.asked" | "form.created" | "session.archived") {
         data["eventCreated"] = v["created"].clone();
     }
-    if matches!(ty.as_str(), "vcs.branch.updated" | "filesystem.changed" | "plugin.updated" | "config.updated") {
-        data["eventLocation"] = v["location"].clone();
+    // The location an event is about (a branch change's folder, the location `location.shutdown`
+    // evicted, a location-scoped catalog update).
+    let location = v["location"].take();
+    if !location.is_null() && (data.is_object() || data.is_null()) {
+        data["eventLocation"] = location;
     }
     Some(Incoming::Event { ty, data })
 }

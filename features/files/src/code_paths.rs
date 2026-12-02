@@ -223,8 +223,7 @@ pub(crate) fn execute_resolve_code_link(srv: &Server, dir: &str, path: &str) -> 
 pub(crate) fn execute_check_code_path(srv: &Server, dir: &str, target: &str) -> bool {
     let parent = opencode_kit::path::parent(target);
     super::data::fetch_live_dir(srv, dir, parent)
-        .iter()
-        .any(|(p, is_dir)| !is_dir && p == target)
+        .is_some_and(|entries| entries.iter().any(|(p, is_dir)| !is_dir && p == target))
 }
 
 /// `checkFileLinkExists` with no base: `~` names the server's `home` (no until it is known,
@@ -236,7 +235,10 @@ fn reply_path_exists(srv: &Server, dir: &str, home: &str, code: &str) -> bool {
     }
     let (path, _) = file_link(code);
     let home = home.replace('\\', "/");
-    let expanded = path.strip_prefix("~/").or((path == "~").then_some("")).filter(|_| !home.is_empty()).map(|rest| format!("{}/{rest}", home.trim_end_matches('/')));
+    let expanded = path.strip_prefix("~/").or((path == "~").then_some("")).filter(|_| !home.is_empty()).map(|rest| {
+        let base = home.trim_end_matches('/');
+        if rest.is_empty() { base.to_owned() } else { format!("{base}/{rest}") }
+    });
     let path = expanded.unwrap_or(path);
     if path.is_empty() || path.starts_with('~') || path.starts_with("//") || browser_policy::is_raw_unc_href(&path) {
         return false;
@@ -253,8 +255,7 @@ fn reply_path_exists(srv: &Server, dir: &str, home: &str, code: &str) -> bool {
     // Lists the folder instead of reading the file, so a check moves no content.
     let name = opencode_kit::path::basename(&path);
     super::data::fetch_live_dir(srv, dir, opencode_kit::path::parent(&path))
-        .iter()
-        .any(|(p, is_dir)| !is_dir && opencode_kit::path::basename(p) == name)
+        .is_some_and(|entries| entries.iter().any(|(p, is_dir)| !is_dir && opencode_kit::path::basename(p) == name))
 }
 
 /// The single-backtick code spans of Markdown `src` outside fenced blocks that read as paths.

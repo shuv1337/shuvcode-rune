@@ -14,6 +14,7 @@ change and upstream merge.
 | --- | --- |
 | Upstream repository | `https://github.com/anomalyco/opencode-rune` (`upstream/dev`) |
 | Upstream base at fork | `99459a2c` (`Upstream ledger round 133: official to 8ec08f4913 (#1339)`) |
+| Last synced upstream commit | `4e9ee033df` (`Upstream ledger round 411`) |
 | Fork repository | `https://github.com/shuv1337/shuvcode-rune` (`origin/dev`) |
 | Default branch | `dev` |
 | License | MIT (`LICENSE`, `THIRD_PARTY_NOTICES.md`) |
@@ -143,8 +144,9 @@ comments so every `upstream/dev` merge is predictable:
 Keep `dev` in sync with `upstream/dev` regularly using plain `git` and
 `scripts/fork-sync.sh`:
 
-1. Inspect incoming upstream commits:
+1. Run the JSON preflight, then inspect incoming upstream commits:
    ```sh
+   scripts/fork-sync-triage.sh
    scripts/fork-sync.sh
    ```
 2. On a clean tree (or dedicated `sync-upstream-<date>` branch), merge
@@ -154,7 +156,7 @@ Keep `dev` in sync with `upstream/dev` regularly using plain `git` and
    ```
 3. Resolve any conflicts by preserving the five deliberate deltas and the
    canonical identity table above while accepting upstream changes everywhere
-   else.
+   else. See [recorded resolutions](upstream-sync/fork-resolutions.md).
 4. Run validation gates:
    ```sh
    scripts/guardrails.sh

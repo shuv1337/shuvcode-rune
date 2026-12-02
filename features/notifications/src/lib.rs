@@ -7,13 +7,15 @@
 //!
 //! Only a live window with a person at it posts (`NotificationsHost::persists`), through
 //! `rune_notify`: Notification Center on macOS, toasts on Windows (`identify` gives the app its
-//! name and icon there). On `wasm32` and Linux where `rune_notify::available()` is `false`,
+//! name and icon there), and `org.freedesktop.Notifications` on Linux (`identify` registers the
+//! display name and `opencode-rune` desktop entry). Where `rune_notify::available()` is `false`,
 //! platform calls are safe no-ops.
 
 #![forbid(unsafe_code)]
 
 pub mod actions;
 pub mod host;
+pub mod plugin;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -24,6 +26,7 @@ use serde_json::Value;
 
 pub use actions::{Ask, Choice, Outcome};
 pub use host::{NotificationReply, NotificationsHost};
+pub use plugin::{PLUGIN_CAP, PluginNotice, claim_plugin_notice, clear_plugin_notifications, post_plugin_os};
 pub use opencode_runtime::{NotifyKind, NotifyKind as Kind, NotifyKinds, NotifyKinds as Kinds};
 
 /// Desktop's `MAX_ACTIVE_NOTIFICATIONS`.
@@ -132,6 +135,12 @@ pub struct Coordinator {
     ext_shown: VecDeque<(String, String, String, String)>,
     /// Extension toasts the cap pushed out, (window, extension id, notification id), until that window's poll.
     ext_evicted: Vec<(String, String, String)>,
+    /// Plugin OS notifications, oldest first: `(os_id, plugin_id, window_id)`.
+    pub(crate) plugin_shown: VecDeque<(String, String, String)>,
+    /// Deduplication keys claimed by `Notifications:Notify({ id = ... })` across windows/repeats.
+    pub(crate) plugin_claimed: VecDeque<String>,
+    /// Sequence counter for plugin notifications without an explicit `id`.
+    pub(crate) plugin_seq: u64,
 }
 
 /// Browser-extension toasts the app keeps in the system's list at once, across all extensions.
@@ -204,10 +213,11 @@ impl Notifier {
             return;
         };
         COORDINATOR.with_borrow_mut(|c| {
-            let before = c.shown.len() + c.ext_shown.len();
+            let before = c.shown.len() + c.ext_shown.len() + c.plugin_shown.len();
             c.shown.retain(|(shown, _)| shown != id);
             c.ext_shown.retain(|(shown, ..)| shown != id);
-            if c.shown.len() + c.ext_shown.len() != before {
+            c.plugin_shown.retain(|(shown, ..)| shown != id);
+            if c.shown.len() + c.ext_shown.len() + c.plugin_shown.len() != before {
                 sink.remove(id);
             }
         });
@@ -303,6 +313,9 @@ pub fn quitting(host: &mut dyn NotificationsHost) {
         for (id, ..) in c.ext_shown.drain(..) {
             sink.remove(&id);
         }
+        for (id, ..) in c.plugin_shown.drain(..) {
+            sink.remove(&id);
+        }
     });
 }
 
@@ -360,7 +373,7 @@ pub fn clear_extension(host: &mut dyn NotificationsHost, os_id: &str) {
 }
 
 /// What `ty` posts, if anything: the kind, its title, the session a click opens and the body.
-fn decide(host: &dyn NotificationsHost, ty: &str, data: &Value, sid: &str) -> Option<(Kind, &'static str, String, String)> {
+fn decide(host: &dyn NotificationsHost, ty: &str, data: &Value, sid: &str, running_child: bool) -> Option<(Kind, &'static str, String, String)> {
     // A muted session, or one under a muted root, posts nothing (`notification.tsx`'s `muted`).
     if host.is_session_silenced(sid) {
         return None;
@@ -368,7 +381,7 @@ fn decide(host: &dyn NotificationsHost, ty: &str, data: &Value, sid: &str) -> Op
     let prefs = host.notification_prefs();
     match ty {
         "session.execution.succeeded" if prefs.agent => {
-            if host.has_running_child(sid) || !host.is_root_session(sid) {
+            if running_child || !host.is_root_session(sid) {
                 return None;
             }
             let title = host.tab_title(sid)?;
@@ -426,10 +439,17 @@ fn request(ty: &str, data: &Value, sid: &str) -> Option<(Kind, &'static str, Str
 ///
 /// `claim` receives whether this window decided to post and returns `true` when this window won
 /// the per-event claim across windows (e.g. `StreamEvent::take(&e.notice, want)`).
-pub fn notify_event(host: &mut dyn NotificationsHost, ty: &str, data: &Value, sid: &str, claim: &mut dyn FnMut(bool) -> bool) -> bool {
+pub fn notify_event(host: &mut dyn NotificationsHost, ty: &str, data: &Value, sid: &str, running_child: bool, claim: &mut dyn FnMut(bool) -> bool) -> bool {
     if !host.notifier().shows() {
         return false;
     }
+    let decided = decide(host, ty, data, sid, running_child);
+    if !claim(decided.is_some()) {
+        return false;
+    }
+    let Some((kind, title, session, body)) = decided else {
+        return false;
+    };
     if matches!(ty, "permission.asked" | "form.created") {
         let id = if data["form"].is_object() { &data["form"]["id"] } else { &data["id"] };
         let id = id.as_str().unwrap_or("");
@@ -438,13 +458,6 @@ pub fn notify_event(host: &mut dyn NotificationsHost, ty: &str, data: &Value, si
             return false;
         }
     }
-    let decided = decide(host, ty, data, sid);
-    if !claim(decided.is_some()) {
-        return false;
-    }
-    let Some((kind, title, session, body)) = decided else {
-        return false;
-    };
     // A request's toast says what it asks and carries its answers; a run's is per session.
     let (id, body, ask) = match actions::ask(ty, data) {
         Some(ask) => (format!("req-{}", ask.request()), actions::body(&body, &ask), Some(ask)),
@@ -456,19 +469,6 @@ pub fn notify_event(host: &mut dyn NotificationsHost, ty: &str, data: &Value, si
     let focused = host.is_window_focused();
     let note = Note { id, kind, title, body, session, ask, window };
     host.notifier_mut().post(note, &server, focused);
-    true
-}
-
-/// Delivers a plugin's notification (`Notifications:Notify`): skipped when `session` is muted
-/// (itself or through its root), otherwise handed to [`NotificationsHost::show_plugin_notification`].
-/// Returns `true` when shown.
-pub fn notify_plugin(host: &mut dyn NotificationsHost, title: String, body: String, session: Option<&str>) -> bool {
-    if let Some(id) = session
-        && host.is_session_silenced(id)
-    {
-        return false;
-    }
-    host.show_plugin_notification(title, body, session);
     true
 }
 
@@ -488,12 +488,34 @@ pub fn poll(host: &mut dyn NotificationsHost, tx: &mut Tx) -> bool {
     }
     let mut opened = false;
     for mut click in actions::take(host) {
+        if click.get("kind") == Some("plugin") {
+            let plugin_id = click.get("plugin_id").unwrap_or("").to_owned();
+            let callback_id = click.get("callback_id").unwrap_or("").to_owned();
+            let session = click.get("session").unwrap_or("").to_owned();
+            let from = click.get("server").unwrap_or("").to_owned();
+            let orphaned_window_cb = callback_id.starts_with("w:")
+                && click.get("window") != Some(host.window_id());
+            if host.is_live() && !(session.is_empty() && orphaned_window_cb) {
+                host.activate_window(click.activation_token());
+            }
+            host.notifier_mut().take_out(&click.id);
+            if !session.is_empty() {
+                let own_base = host.own_server_base();
+                let server = click_server(own_base.as_deref(), &from);
+                host.open_session_from_notification(&server, &session, tx);
+            }
+            if !plugin_id.is_empty() && !callback_id.is_empty() {
+                host.on_plugin_notification_clicked(&plugin_id, &callback_id, tx);
+            }
+            opened = true;
+            continue;
+        }
         if click.get("kind") == Some("extension") {
             let ext_id = click.get("ext_id").unwrap_or("").to_owned();
             let notif_id = click.get("ext_notif_id").unwrap_or("").to_owned();
             if !ext_id.is_empty() && !notif_id.is_empty() {
                 if host.is_live() {
-                    rune_notify::bring_to_front();
+                    host.activate_window(click.activation_token());
                 }
                 host.notifier_mut().take_out(&click.id);
                 host.on_extension_notification_clicked(&ext_id, &notif_id);
@@ -518,7 +540,7 @@ pub fn poll(host: &mut dyn NotificationsHost, tx: &mut Tx) -> bool {
             continue;
         }
         if host.is_live() {
-            rune_notify::bring_to_front();
+            host.activate_window(click.activation_token());
         }
         let own_base = host.own_server_base();
         let server = click_server(own_base.as_deref(), from);
@@ -581,22 +603,25 @@ pub fn clicked(click: &rune_notify::Click) {
 
 /// Gives a windowed run the app's identity before its window opens, writing nothing: on Windows
 /// the `AppUserModelID` its taskbar button groups under (the Start menu shortcut carries it too)
-/// and its toasts carry. The setup registered the toasts' name and icon and the app's URL scheme
-/// for the install (`win_install::register`); [`settle_identity`] finds out after the first frame
-/// whether this is that install. macOS takes all of it from the bundle.
-#[cfg(target_os = "windows")]
+/// and its toasts carry; on Linux the display name and `desktop-entry` hint (`opencode-rune`,
+/// matching `opencode-rune.desktop` and `rune::set_app_id`) so the notification daemon resolves
+/// the app's name and icon. On Windows, the setup registered the toasts' name and icon and the
+/// app's URL scheme for the install (`win_install::register`), and [`settle_identity`] finds out
+/// after the first frame whether this is that install. macOS takes all of it from the bundle.
 pub fn identify(product: &win_install::Product, headless: bool) {
     if headless {
         return;
     }
+    #[cfg(target_os = "windows")]
     if let Err(e) = rune_notify::adopt(&rune_notify::Identity::new(product.id(), product.name())) {
         eprintln!("notifications: {e}");
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn identify(product: &win_install::Product, headless: bool) {
-    let _ = (product, headless);
+    #[cfg(target_os = "linux")]
+    if let Err(e) = rune_notify::register(&rune_notify::Identity::new("opencode-rune", product.name())) {
+        eprintln!("notifications: {e}");
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let _ = product;
 }
 
 /// After the first frame, off the UI thread: the registered install's toasts open the app's

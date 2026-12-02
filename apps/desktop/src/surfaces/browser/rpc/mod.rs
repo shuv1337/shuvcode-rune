@@ -9,6 +9,7 @@ mod exec;
 pub mod express;
 mod frames;
 mod hold;
+mod pending_previews;
 mod session;
 mod start_gate;
 mod suppression;
@@ -29,11 +30,12 @@ use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
 pub use self::comes_back::person_came;
+pub use self::exec::wake::{is_tab_or_session_busy, on_tab_hibernated};
 use self::session::SessionAttachment;
 pub use self::tunnel::grant_remote_navigation;
 use self::start_gate::{StartWaiter, drain_start_waiters};
 pub use self::start_gate::{hold_start_gate, release_start_waiters};
-use self::suppression::{maybe_start_capability_probe, server_suppressed, sync_mcp_suppression};
+use self::suppression::{maybe_start_capability_probe, server_suppressed, session_suppressed, sync_mcp_suppression};
 use crate::{App, Route, Source};
 
 pub static BROWSER_RPC: Slot<BrowserRpcState> = Slot::new();
@@ -111,7 +113,7 @@ pub struct BrowserRpcState {
     /// sessions/tab close/slow SSE until reconnect or `plugin.updated`).
     server_verdicts: BTreeMap<ServerKey, (Server, u64, ServerRpcVerdict)>,
     probe_gen: u64,
-    mcp_suppressed: BTreeMap<ServerKey, (Server, bool)>,
+    mcp_suppressed: BTreeMap<ServerKey, (Server, BTreeSet<String>)>,
     tunnels: tunnel::RemoteTunnelManager,
     worker_tx: Sender<WorkerMsg>,
     worker_rx: Receiver<WorkerMsg>,
@@ -121,6 +123,7 @@ pub struct BrowserRpcState {
     /// App-wide single active trace owner (`Some(host_id)` while tracing; official `shared.trace`).
     pub(super) active_trace_host: Option<u64>,
     holds: hold::RpcHoldManager,
+    wake: std::cell::Cell<hold::RpcWake>,
 }
 
 impl Default for BrowserRpcState {
@@ -144,19 +147,23 @@ impl Default for BrowserRpcState {
             ref_counter: 0,
             active_trace_host: None,
             holds: hold::RpcHoldManager::default(),
+            wake: std::cell::Cell::new(hold::RpcWake::Idle),
         }
     }
 }
 
 /// Whether legacy local `browser_*` MCP tools must be suppressed on `server_key` / `session_id`:
-/// fail closed on live servers until the server is proven `Unsupported` or `Unavailable` (via
-/// session attach or one-shot capability probe), keeping `LegacyAllowed` sticky per window
-/// endpoint until reconnect or `plugin.updated`.
-pub fn is_mcp_browser_suppressed(app: &App, server_key: &ServerKey, _session_id: Option<&str>) -> bool {
+/// per-session when `session_id` is known (only attached/reconnecting/`BrowserGrant::Held`
+/// sessions), falling back to fail-closed server suppression when `session_id` is `None`.
+pub fn is_mcp_browser_suppressed(app: &App, server_key: &ServerKey, session_id: Option<&str>) -> bool {
     if !app.live() {
         return false;
     }
-    server_suppressed(app.kernel.slots.get(&BROWSER_RPC), server_key)
+    let st = app.kernel.slots.get(&BROWSER_RPC);
+    match session_id {
+        Some(sid) => session_suppressed(app, st, server_key, sid),
+        None => server_suppressed(st, server_key),
+    }
 }
 
 /// Returns the owning `ServerKey` of any session tracked in `BROWSER_RPC` (including background
@@ -182,29 +189,7 @@ pub fn session_prompt_gate_settled(app: &App, server_key: &ServerKey, session_id
         .is_none_or(|att| att.attach.prompt_gate_settled())
 }
 
-static CONNECTED_BASES: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeSet::new()));
-
-fn mark_base_connected(base: &str) {
-    CONNECTED_BASES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(base.to_owned());
-}
-
-fn clear_base_connected(base: &str) {
-    CONNECTED_BASES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(base);
-}
-
-fn is_base_connected(base: &str) -> bool {
-    CONNECTED_BASES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(base)
-}
+use self::workers::{clear_base_connected, is_base_connected, mark_base_connected};
 
 /// Called when `/api/event` drops (`Incoming::StreamDown`) so stale connected bases and remote
 /// tunnels are cleared immediately.
@@ -336,10 +321,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
 
     // 1. Drain worker messages (attach outcomes & fetched commands).
-    let msgs: Vec<WorkerMsg> = {
-        let st = app.kernel.slots.get_mut(&BROWSER_RPC);
-        st.worker_rx.try_iter().collect()
-    };
+    let msgs: Vec<WorkerMsg> = app.kernel.slots.untracked(&BROWSER_RPC).worker_rx.try_iter().collect();
     let mut pending_effects = Vec::new();
     let mut fetched_commands = Vec::new();
     for msg in msgs {
@@ -481,7 +463,13 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
 
     // 4. Start newly fetched commands & step in-flight commands without blocking the UI thread.
-    // Move `sessions` temporarily out of `Slot` so executors can mutably borrow `App`.
+    if fetched_commands.is_empty() {
+        let st = app.kernel.slots.untracked(&BROWSER_RPC);
+        if st.sessions.is_empty() && st.holds.is_idle() {
+            st.wake.set(hold::RpcWake::Idle);
+            return changed;
+        }
+    }
     let (mut sessions, mut holds, mut ref_counter, waker) = {
         let st = app.kernel.slots.get_mut(&BROWSER_RPC);
         (std::mem::take(&mut st.sessions), std::mem::take(&mut st.holds), st.ref_counter, st.waker.clone())
@@ -528,6 +516,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let (cmd_changed, cmd_wake) =
             exec::poll_commands(att, app, now, &mut ref_counter, waker.clone(), tx);
         changed |= cmd_changed;
+        changed |= pending_previews::flush(att, app, tx);
         if let Some(w) = cmd_wake {
             earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
         }
@@ -569,6 +558,14 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
     }
 
+    let active_root = app
+        .active_session_id()
+        .map(|sid| app.panel_root(sid).to_owned());
+    session::prune_idle_captures(&mut sessions, |sid| {
+        active_root.as_deref() == Some(app.panel_root(sid))
+            || app.session_busy(sid)
+            || app.subtree_busy(sid)
+    });
     if let Some(w) = holds.sync(app, &mut sessions, now) {
         earliest_wake = Some(earliest_wake.map_or(w, |cur| cur.min(w)));
     }
@@ -580,13 +577,12 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
     apply_batch_effects(app, tick_effects, Some(tx));
 
-    if let Some(at) = earliest_wake {
-        // Never spin the UI thread at 0 ms if a deadline just arrived.
-        let delay = at
-            .saturating_duration_since(now)
-            .max(std::time::Duration::from_millis(10));
+    let wake_cell = &app.kernel.slots.untracked(&BROWSER_RPC).wake;
+    let mut wake = wake_cell.get();
+    if let Some(delay) = wake.step(now, earliest_wake) {
         tx.wake_after(delay);
     }
+    wake_cell.set(wake);
     changed
 }
 
@@ -755,15 +751,19 @@ fn apply_batch_effects(
                         att.mark_cancelled(id);
                     }
                     let cmds = std::mem::take(&mut att.active_commands);
+                    let mut cancelled = Vec::new();
                     let mut kept = Vec::with_capacity(cmds.len());
-                    for mut cmd in cmds {
+                    for cmd in cmds {
                         if request_ids.iter().any(|id| id == &cmd.request_id) {
-                            cmd.cancel_cleanup(att, app, tx_opt.as_deref_mut());
+                            cancelled.push(cmd);
                         } else {
                             kept.push(cmd);
                         }
                     }
                     att.active_commands = kept;
+                    for mut cmd in cancelled {
+                        cmd.cancel_cleanup(att, app, tx_opt.as_deref_mut());
+                    }
                 }
                 AttachEffect::ActivateTunnel { .. }
                 | AttachEffect::ScheduleTimer { .. }

@@ -42,6 +42,7 @@ pub enum ConnectRequest {
     PickerRead {
         generation: Attempt,
         list: PickerList,
+        dir: Option<String>,
         read: PickerRead,
     },
     LoadIntegration {
@@ -125,6 +126,7 @@ pub enum ConnectReply {
     PickerRead {
         generation: Attempt,
         list: PickerList,
+        dir: Option<String>,
         read: PickerRead,
         value: Option<Value>,
         client_error: bool,
@@ -178,7 +180,7 @@ pub fn execute_request(srv: &Server, request: ConnectRequest) -> ConnectReply {
             let read = catalog::fetch_read(srv, dir.as_deref());
             ConnectReply::CatalogsSynced { dir, read, after }
         }
-        ConnectRequest::PickerRead { generation, list, read } => picker_reads::execute(srv, generation, list, read),
+        ConnectRequest::PickerRead { generation, list, dir, read } => picker_reads::execute(srv, generation, list, dir, read),
         ConnectRequest::LoadIntegration { session, provider, dir, attempt } => {
             let catalog = match srv.integration(&provider, dir.as_deref()) {
                 Ok(i) => Catalog { methods: i.connect_methods(), integration: Some(i) },
@@ -280,16 +282,20 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
                 }
                 SyncAfter::ClaudeConfirm { session, check } => {
                     let problem = crate::accounts_of(host, CLAUDE).problem;
-                    let first = crate::first_model(host, CLAUDE);
-                    crate::connect_event(host, Event::ClaudeConfirmed { session, check, problem, first }, tx);
+                    let has_models = crate::has_models(host, CLAUDE);
+                    crate::connect_event(host, Event::ClaudeConfirmed { session, check, problem, has_models }, tx);
                 }
                 SyncAfter::RefreshConnection { dir, provider, session, attempt, tries } => {
                     finish_refresh_connection(host, dir, provider, session, attempt, tries, ok, tx);
                 }
             }
         }
-        ConnectReply::PickerRead { generation, list, read, value, client_error } => {
-            picker_reads::apply(host, generation, list, read, value, client_error, tx);
+        ConnectReply::PickerRead { generation, list, dir, read, value, client_error } => {
+            picker_reads::apply(
+                host,
+                picker_reads::PickerReadReply { generation, list, dir, read, value, client_error },
+                tx,
+            );
         }
         ConnectReply::DialogResult { session, provider, event, catalog } => {
             crate::connect_event(host, Event::Result { session, provider, event, catalog }, tx);
@@ -406,14 +412,39 @@ pub(crate) fn run_effect(host: &mut dyn ConnectHost, effect: Effect, scope: Opti
             };
             host.toast_succeed(format!("{name} connected"), description);
         }
-        Effect::Apply(key) => host.apply_connected_model(&key, scope, tx),
+        Effect::Apply { key, variant } => host.apply_connected_model(&key, variant.as_deref(), scope, tx),
         Effect::Close => crate::close(host, tx),
     }
 }
 
+/// Activates a stored credential outside an open Connect dialog (`opencode#66848`).
+pub(crate) fn activate_account(host: &mut dyn ConnectHost, provider_name: &str, account_id: &str, account_label: &str) {
+    let provider_name = provider_name.to_owned();
+    let account_label = account_label.to_owned();
+    let account = account_id.to_owned();
+    if !host.can_write() {
+        host.toast_fail(opencode_i18n::t!("common.requestFailed").to_owned(), read_only());
+        return;
+    }
+    host.spawn_job(ConnectJob::Server {
+        delay: Duration::ZERO,
+        request: ConnectRequest::AccountActivate { session: 0, attempt: 0, provider_name, account_label, account },
+    });
+}
+
 fn settle_account(host: &mut dyn ConnectHost, session: u32, attempt: u32) {
-    let dir = crate::connect_dir(host).map(str::to_owned);
-    catalog::sync_catalogs_with(host, dir, SyncAfter::AccountSettled { session, attempt });
+    let dir = crate::connect_dir(host)
+        .map(str::to_owned)
+        .or_else(|| {
+            let d = host.active_directory();
+            (!d.is_empty()).then_some(d)
+        });
+    let after = if session == 0 {
+        SyncAfter::None
+    } else {
+        SyncAfter::AccountSettled { session, attempt }
+    };
+    catalog::sync_catalogs_with(host, dir, after);
 }
 
 fn run_sign_in(host: &mut dyn ConnectHost, session: u32, provider: String, effect: SignIn, tx: &mut Tx) {
@@ -560,12 +591,30 @@ fn finish_refresh_connection(
         });
         return;
     }
-    let catalog = Snapshot { pending: tries == Some(0) && !console_loaded(host), first: crate::first_model(host, &provider) };
+    let catalog = Snapshot {
+        pending: tries == Some(0) && !console_loaded(host),
+        has_models: crate::has_models(host, &provider),
+        sign_in_model: (provider != CONSOLE).then(|| sign_in_model(host, &provider)).flatten(),
+    };
     crate::connect_event(
         host,
         Event::Result { session, provider, event: Answer::RefreshSucceeded { attempt }, catalog: Some(catalog) },
         tx,
     );
+}
+
+/// Recommended default model + variant applied right after signing in to a provider
+/// (`signInDefaults`, `packages/app/src/providers/connect/controller.ts:33,113-126`, `opencode#67447`).
+const SIGN_IN_DEFAULTS: &[(&str, &str, &str)] = &[("google-ai-plan", "gemini-4-hydrogen", "high")];
+
+fn sign_in_model(host: &dyn ConnectHost, provider: &str) -> Option<crate::dialog::ModelChoice> {
+    let &(_, model_id, preset_variant) = SIGN_IN_DEFAULTS.iter().find(|&&(p, _, _)| p == provider)?;
+    let model = crate::steps::connection_groups(host, provider)
+        .into_iter()
+        .flat_map(|(_, models)| models)
+        .find(|m| m.provider == provider && m.id == model_id)?;
+    let variant = model.variants.iter().any(|v| v == preset_variant).then(|| preset_variant.to_owned());
+    Some(crate::dialog::ModelChoice { key: model.key, variant })
 }
 
 /// A signed-in Console workspace lists its own providers beside the free `opencode` one.

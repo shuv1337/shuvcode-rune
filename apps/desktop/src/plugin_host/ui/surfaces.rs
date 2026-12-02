@@ -32,17 +32,29 @@ pub fn note_error() {
 /// whose render fails draws nothing and isn't run again until the plugin reloads; the console
 /// has the error. Other surfaces show the error card with Reload.
 pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: Data) -> El {
+    render_opt_hashed(app, p, i, surface, f, props, None).unwrap_or_else(el)
+}
+
+/// Like [`render`], returning `None` when a `slot:*` surface failed or returned `nil` so callers
+/// never wrap empty plugin slots in padded/margined host containers.
+pub(super) fn render_opt(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: Data) -> Option<El> {
+    render_opt_hashed(app, p, i, surface, f, props, None)
+}
+
+/// Like [`render_opt`], accepting a precomputed `props_hash` to avoid formatting large prop
+/// payloads (such as full message text) on every frame.
+pub(super) fn render_opt_hashed(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: Data, props_hash: Option<u64>) -> Option<El> {
     let plugin = &app.plugins.list[i];
-    let Some(script) = plugin.script() else { return el() };
+    let script = plugin.adopted_script()?;
     let half = &plugin.half;
     let chrome = surface.starts_with("slot:");
     let settings_page = surface.starts_with("page:");
     if half.failed.borrow().contains(surface) {
         if chrome {
-            return el();
+            return None;
         }
         if settings_page {
-            return page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None);
+            return Some(page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None));
         }
     }
     struct RestoreFailed(bool);
@@ -53,27 +65,52 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     }
     let restore_failed = RestoreFailed(FAILED.replace(false));
     app.plugins.dark.set(p.dark);
+    let reduced_motion = *app.appearance_state.reduced_motion;
+    script.set_reduced_motion(reduced_motion);
     let reads = half.reads.borrow().get(surface).cloned().unwrap_or_default();
     let mut h = std::hash::DefaultHasher::new();
-    (half.surface_version(Some(script)), epoch(), p.theme, p.generation, p.dark, cx::stamp(app, &reads)).hash(&mut h);
-    format!("{props:?}").hash(&mut h);
+    (half.surface_version(Some(script)), epoch(), p.theme, p.generation, p.dark, reduced_motion, cx::stamp(app, &reads)).hash(&mut h);
+    match props_hash {
+        Some(ph) => ph.hash(&mut h),
+        None => format!("{props:?}").hash(&mut h),
+    }
     let version = h.finish();
     let before = script.metrics().renders;
     let props_for_bench = crate::flag("--luau-bench").then(|| props.clone());
     let trace_args = crate::files::trace::on().then(|| format!("{props:?}"));
     let t0 = crate::files::trace::on().then(rune::time::Instant::now);
     let id = half.id.clone();
-    let (built, read) = cx::recording(|| cx::rendering_as(&id, || cx::enter(app, || script.render_fn::<App>(surface, version, p.dark, f, props))));
+    let _ = opencode_plugin_runtime::contribs::take_last_slot_returned_nil();
+    let embed_guard = crate::plugin_host::native::embeds::begin_surface_render();
+    let dnd_guard = super::dnd::begin_surface_render(surface);
+    let _split_guard = super::split_pane::begin_surface_render();
+    let (built, read) = cx::recording(|| {
+        cx::rendering_as(&id, || {
+            super::tooltip::with_surface(surface, || {
+                cx::enter(app, || script.render_fn::<App>(surface, version, p.dark, f, props))
+            })
+        })
+    });
+    let executed = script.metrics().renders > before;
+    dnd_guard.finish(app, &id, surface, executed);
+    embed_guard.finish(app, id.clone(), surface, executed);
     let failed = FAILED.get();
     drop(restore_failed);
     if failed && (chrome || settings_page) {
         half.failed.borrow_mut().insert(surface.to_owned());
         if chrome {
-            return el();
+            return None;
         }
-        return page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None);
+        return Some(page_error_card(p, &plugin.manifest.id, &plugin.manifest.name, None));
     }
-    if script.metrics().renders > before {
+    if executed {
+        if chrome {
+            if opencode_plugin_runtime::contribs::take_last_slot_returned_nil() {
+                half.empty.borrow_mut().insert(surface.to_owned());
+            } else {
+                half.empty.borrow_mut().remove(surface);
+            }
+        }
         if let (Some(t0), Some(args_str)) = (t0, trace_args) {
             crate::files::trace::luau(&plugin.manifest.id, "render", surface, &args_str, t0.elapsed().as_micros() as u64);
         }
@@ -88,7 +125,10 @@ pub fn render(app: &App, p: &Pal, i: usize, surface: &str, f: &Function, props: 
     // keeps the view it built until its own reads move.
     half.reads.borrow().get(surface).into_iter().flatten().for_each(|dep| cx::read(dep.clone()));
     cx::read(cx::Dep::Plugin(id));
-    built
+    if chrome && half.empty.borrow().contains(surface) {
+        return None;
+    }
+    Some(built)
 }
 
 /// `--luau-bench`: the first three times a surface rebuilds (the first often runs before its
@@ -126,7 +166,7 @@ fn bench(app: &App, p: &Pal, script: &rune_luau::Script, surface: &str, f: &Func
     }
 }
 /// Each running plugin's contributions of one kind, with the plugin's index.
-fn each<'a, S: 'a, R>(app: &'a App, pick: impl Fn(&Contribs) -> Vec<R> + 'a) -> Vec<(usize, R)> {
+pub(super) fn each<'a, S: 'a, R>(app: &'a App, pick: impl Fn(&Contribs) -> Vec<R> + 'a) -> Vec<(usize, R)> {
     let _ = std::marker::PhantomData::<S>;
     app.plugins
         .listed()
@@ -137,7 +177,7 @@ fn each<'a, S: 'a, R>(app: &'a App, pick: impl Fn(&Contribs) -> Vec<R> + 'a) -> 
 /// Asks each dormant plugin among `found` (from [`each`]) to start: `now` at the next turn, for
 /// a surface that shows it, else in idle time. A dormant plugin's entries have no functions, so the
 /// surface draws without them meanwhile.
-fn want_asleep<R>(app: &App, found: &[(usize, R)], now: bool) {
+pub(super) fn want_asleep<R>(app: &App, found: &[(usize, R)], now: bool) {
     for (i, _) in found {
         let p = &app.plugins.list[*i];
         if !p.running() {
@@ -153,34 +193,11 @@ fn take<S: Clone>(list: &[Contrib<S>], f: &str) -> Vec<(&'static str, S, Option<
 
 // ---- Slots, titlebar, composer -----------------------------------------------------------------
 
-/// What plugins put in shell slot `name` (`window.bottom`, `session.header`) for session
-/// `session`.
-pub fn slot(app: &App, p: &Pal, name: &str, session: &str) -> Vec<El> {
-    slot_with(app, p, name, session, true, false)
-}
-
-/// [`slot`] as the session header draws it: `active` for the routed session, `compact` in a
-/// narrow header. In `order`.
-pub fn slot_with(app: &App, p: &Pal, name: &str, session: &str, active: bool, compact: bool) -> Vec<El> {
-    let directory = app.session(session).map_or("", |s| s.directory.as_str()).to_owned();
-    let found = each::<(), _>(app, |c| c.slots.iter().filter(|s| s.spec.at.as_str() == name).map(|s| (s.spec.clone(), s.f("render").cloned())).collect());
-    want_asleep(app, &found, true);
-    let mut all = found
-        .into_iter()
-        .filter_map(|(i, (spec, f))| {
-            let props = map([
-                ("sessionId", Data::String(session.to_owned())),
-                ("directory", Data::String(directory.clone())),
-                ("active", Data::Bool(active)),
-                ("compact", Data::Bool(compact)),
-                ("shown", Data::Bool(true)),
-            ]);
-            Some((spec.order.unwrap_or(0), render(app, p, i, &format!("slot:{name}:{}:{session}", spec.id), &f?, props)))
-        })
-        .collect::<Vec<_>>();
-    all.sort_by_key(|(order, _)| *order);
-    all.into_iter().map(|(_, el)| el).collect()
-}
+pub use super::slots::{
+    draft_composer_after_slots, has_slot, home_main_slots, message_footer_slots, message_footer_version,
+    message_menu_slots, new_tab_slot, sidebar_header_slots, sidebar_section_slots, slot, slot_with,
+    window_overlay_slots,
+};
 
 /// Titlebar items: each plugin's `show()` answer as a [`titlebar_pill`](super::titlebar_pill),
 /// in the titlebar or, `vertical`, the sidebar's footer.
@@ -190,7 +207,7 @@ fn titlebar_pills(app: &App, p: &Pal, vertical: bool) -> Vec<El> {
     found
         .into_iter()
         .filter_map(|(i, (key, show, run))| {
-            let script = app.plugins.list[i].script()?;
+            let script = app.plugins.list[i].adopted_script()?;
             let view: opencode_plugin_spec::TitlebarItemView = cx::enter(app, || script.eval_fn::<Data>(show.as_ref()?, ()).ok())?.decode().ok()?;
             let plugin = app.plugins.list[i].manifest.id.as_str();
             let icon = view.icon.as_deref().map_or(&super::titlebar_pill::DOWNLOAD, |name| crate::plugin_host::icons::resolve(plugin, name));
@@ -234,7 +251,7 @@ pub fn pill_views(app: &App, p: &Pal, session: &str) -> Vec<El> {
     found
         .into_iter()
         .filter_map(|(i, (key, id, show, menu, run))| {
-            let script = app.plugins.list[i].script()?;
+            let script = app.plugins.list[i].adopted_script()?;
             let props = map([("sessionId", Data::String(session.to_owned())), ("directory", Data::String(directory.clone()))]);
             let view: opencode_plugin_spec::ComposerPillView = cx::enter(app, || script.eval_fn::<Data>(show.as_ref()?, props.clone()).ok())?.decode().ok()?;
             let anchor = format!("plugin-pill-{key}");
@@ -287,7 +304,7 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
     if let Overlay::PillMenu { anchor, .. } = &app.plugins.overlay {
         let pill = half.contribs.borrow().composer_pills.iter().find(|c| c.spec.id == *id).map(|c| (c.key, c.f("renderMenu").cloned(), c.f("show").cloned()));
         let Some((key, Some(menu), show)) = pill else { return Vec::new() };
-        let script = app.plugins.list[i].script();
+        let script = app.plugins.list[i].adopted_script();
         let view: Option<opencode_plugin_spec::ComposerPillView> = script.and_then(|s| cx::enter(app, || s.eval_fn::<Data>(show.as_ref()?, data.clone()).ok())).and_then(|d| d.decode().ok());
         let content = render(app, p, i, &format!("pill:{id}"), &menu, data.clone());
         // The host keeps only the frame: everything inside, any heading included, is the
@@ -305,7 +322,7 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
             .elevate(p.floating)
             .on_press(|_: &mut App| {})
             .child(content);
-        return vec![scrim, crate::popover::place(&app.diag.knobs, card, anchor, rune::Side::Top, rune::Align::Start, 8.0)];
+        return wrap_popover_modal(app, vec![scrim, crate::popover::place(&app.diag.knobs, card, anchor, rune::Side::Top, rune::Align::Start, 8.0)]);
     }
     let Overlay::Popover { anchor, side, align, gap, flyout, .. } = &app.plugins.overlay else { return Vec::new() };
     let found = half.contribs.borrow().popovers.iter().find(|c| c.spec.id == *id).map(|c| (c.key, c.f("render").cloned()));
@@ -314,7 +331,27 @@ pub fn popover_view(app: &App, p: &Pal) -> Vec<El> {
     let content = col().key(format!("plugin-popover-{key}")).on_press(|_: &mut App| {}).child(content);
     let mut out = vec![scrim, crate::popover::place(&app.diag.knobs, content, anchor, *side, *align, *gap)];
     out.extend(flyout_view(app, p, i, flyout));
-    out
+    wrap_popover_modal(app, out)
+}
+
+/// Wraps a plugin popover's scrim and surface in a raised modal scope when another Rune modal sits
+/// beneath `PLUGIN_TOP` and no `CHROME_POPUP` menu is open above the dialog, so outside clicks and
+/// the popover surface are not blocked by the modal underneath.
+fn wrap_popover_modal(app: &App, out: Vec<El>) -> Vec<El> {
+    if !crate::popup::modal_open_below_popup(app) || app.popup.is_open() {
+        return out;
+    }
+    vec![
+        el().key("plugin-popover-modal")
+            .role("none")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .transition(rune::Transition::none())
+            .modal_tx(false, requests::close_popover)
+            .children(out)
+            .raise(),
+    ]
 }
 
 /// The list a popover row opened, hung beside its row (drawn after the popover that holds the
@@ -364,6 +401,7 @@ fn dialog_card_at(app: &App, p: &Pal, win: [f32; 2]) -> Option<(&'static str, El
         Some(opencode_plugin_spec::DialogSize::Tall) => DialogSize::Tall,
         Some(opencode_plugin_spec::DialogSize::Large) => DialogSize::Large,
         Some(opencode_plugin_spec::DialogSize::XLarge) => DialogSize::XLarge,
+        Some(opencode_plugin_spec::DialogSize::Fullscreen) => DialogSize::Fullscreen,
         _ => DialogSize::Normal,
     };
     // A tall one is `<Dialog size="tall" fit>` (`site-chooser.tsx:356`): as tall as its content up
@@ -371,7 +409,7 @@ fn dialog_card_at(app: &App, p: &Pal, win: [f32; 2]) -> Option<(&'static str, El
     let (fit, default_radius, fill) = match size {
         DialogSize::Normal => (Fit::Content, 6.0, p.layer1),
         DialogSize::Tall => (Fit::Content, 12.0, p.bg_base),
-        DialogSize::Large | DialogSize::XLarge => (Fit::Fixed, 12.0, p.bg_base),
+        DialogSize::Large | DialogSize::XLarge | DialogSize::Fullscreen => (Fit::Fixed, 12.0, p.bg_base),
     };
     let radius = spec.radius.map_or(default_radius, |r| r as f32);
     let content = render(app, p, i, &format!("dialog:{}", open.id), &f, map([("data", open.data.clone())]));

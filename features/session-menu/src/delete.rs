@@ -225,9 +225,11 @@ fn dispatch(host: &mut dyn SessionMenuHost, event: Event, tx: &mut Tx) {
         match effect {
             Effect::Hide(server, ids) => {
                 let _ = on_server(host, &server, |h| {
+                    h.record_inbox_shown();
                     if let Some(sessions) = h.sessions_mut() {
                         sessions.retain(|s| !ids.contains(&s.id));
                     }
+                    h.on_sessions_hidden(&server, &ids);
                 });
             }
             Effect::Defer { server, session, hidden } => {
@@ -250,10 +252,10 @@ pub fn send_delete(host: &mut dyn SessionMenuHost, server: ServerKey, session: S
 
 /// Undo on a delete's toast: its sessions are listed again, nothing sent.
 pub fn undelete(host: &mut dyn SessionMenuHost, server: &ServerKey, hidden: Vec<SessionInfo>) {
-    let _ = on_server(host, server, |h| unhide(h, hidden));
+    let _ = on_server(host, server, |h| unhide(h, server, hidden));
 }
 
-fn unhide(host: &mut dyn SessionMenuHost, hidden: Vec<SessionInfo>) {
+fn unhide(host: &mut dyn SessionMenuHost, server: &ServerKey, hidden: Vec<SessionInfo>) {
     if hidden.is_empty() {
         return;
     }
@@ -263,6 +265,7 @@ fn unhide(host: &mut dyn SessionMenuHost, hidden: Vec<SessionInfo>) {
     {
         sessions.extend(missing);
     }
+    host.on_sessions_unhidden(server);
 }
 
 /// Runs `event` through the deletes sent and carries out what it asks.
@@ -274,15 +277,16 @@ pub(crate) fn sent_event(host: &mut dyn SessionMenuHost, event: SentEvent, why: 
             SentEffect::Removed(server, gone) => {
                 tx.instant();
                 let _ = on_server(host, &server, |h| {
+                    h.record_inbox_shown();
                     if let Some(sessions) = h.sessions_mut() {
                         sessions.retain(|s| !gone.contains(&s.id));
                     }
-                    h.on_sessions_removed(&server, &gone);
+                    h.on_sessions_removed(&server, &gone, tx);
                 });
             }
             SentEffect::Failed(server, hidden) => {
                 tx.instant();
-                let _ = on_server(host, &server, |h| unhide(h, hidden));
+                let _ = on_server(host, &server, |h| unhide(h, &server, hidden));
                 // A refusal with the server's words has its own toast (`from_server`, in
                 // `session_write_replied`).
                 if why.is_empty() {

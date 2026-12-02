@@ -213,12 +213,12 @@ pub fn apply_app_icon() {
 /// of the icon in its exe (1.4 MiB).
 ///
 /// Linux: the desktop finds the app's icon by the window's application id (Wayland `app_id`, X11
-/// `WM_CLASS`), matched to `opencode-rune.desktop`, as Desktop's `StartupWMClass: appId` does.
+/// `WM_CLASS`), matched to `shuvcode-rune.desktop`, as Desktop's `StartupWMClass: appId` does.
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 pub fn apply_app_icon() {
     #[cfg(target_os = "linux")]
     rune::set_app_id("shuvcode-rune");
-    #[cfg(not(bundle_assets))]
+    #[cfg(all(target_os = "macos", not(bundle_assets)))]
     {
         let bundled = std::env::current_exe()
             .ok()
@@ -230,7 +230,7 @@ pub fn apply_app_icon() {
     }
 }
 
-/// Initial server target: `--server` if passed, otherwise `:4096` (plus `service.json` discovery
+/// Initial server target: `--server` if passed, otherwise `:4919` (plus `service.json` discovery
 /// immediately when `on_ready` won't run, such as `--live --snap`).
 pub fn initial_server() -> Server {
     let explicit = crate::arg("--server");
@@ -318,9 +318,6 @@ pub struct Ready {
     pub server: Option<Server>,
     pub beta_tabs: Option<Vec<crate::tabs::Tab>>,
     pub first: Option<Result<First, String>>,
-    /// Nothing accepted a connection at the address, and the reach watcher tries it from now on
-    /// (`Server::watch_reach`): the launch waits for it rather than trying on a timer.
-    pub refused: bool,
     /// The restored session's newest page, asked for beside the first reads, for the session's
     /// reader to take up when the window connects (`Pages::live`).
     pub page: Option<session_pages::Early>,
@@ -500,7 +497,7 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
                 let early = ask_page(&candidate, page.clone());
                 if let Ok(first @ Ok(_)) = head.first.recv() {
                     let beta_tabs = beta_tabs.then(crate::tabs::from_beta).flatten();
-                    out.send(Ready { server: Some(candidate), beta_tabs, first: Some(first), refused: false, page: early }).ok();
+                    out.send(Ready { server: Some(candidate), beta_tabs, first: Some(first), page: early }).ok();
                     if let Some(w) = wake {
                         w();
                     }
@@ -527,6 +524,7 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
                 let (actual, reached) = probe(&server, discover_local, Duration::ZERO, registered_up);
                 (actual, reached, Some(err))
             }
+            None if !discover_local => (server.clone(), true, None),
             None => {
                 let (actual, reached) = probe(&server, discover_local, grace, registered_up);
                 (actual, reached, None)
@@ -534,28 +532,25 @@ pub(super) fn spawn_probe_waking(s: &App, beta_tabs: bool, fallback_fixture: boo
         };
         let ready = if !reached {
             if fallback {
-                Ready { server: None, beta_tabs: None, first: None, refused: false, page: None }
+                Ready { server: None, beta_tabs: None, first: None, page: None }
             } else {
                 let msg = start_err.unwrap_or_else(|| format!("No OpenCode server responded at {}", actual.base));
-                // `service.json` may name another port next time, so a discovered server keeps
-                // its timer.
-                let refused = !discover_local;
-                if refused {
-                    actual.watch_reach(wake.clone());
-                }
-                Ready { server: Some(actual), beta_tabs: None, first: Some(Err(msg)), refused, page: None }
+                Ready { server: Some(actual), beta_tabs: None, first: Some(Err(msg)), page: None }
             }
         } else {
-            // The window counts its patience from here (`poll`).
-            REACHED.store(true, Ordering::Relaxed);
-            took.set(Instant::now()).ok();
-            if let Some(w) = &wake {
-                w();
+            if discover_local {
+                // Only set `REACHED` / `took` after a verified local reach so remote timeouts
+                // never stand in sidecar's saved list or falsely report `Link::Slow`.
+                REACHED.store(true, Ordering::Relaxed);
+                took.set(Instant::now()).ok();
+                if let Some(w) = &wake {
+                    w();
+                }
             }
             let beta_tabs = beta_tabs.then(crate::tabs::from_beta).flatten();
             let page = ask_page(&actual, page);
             let first = First::fetch(&actual);
-            Ready { server: Some(actual), beta_tabs, first: Some(first), refused: false, page }
+            Ready { server: Some(actual), beta_tabs, first: Some(first), page }
         };
         out.send(ready).ok();
         if let Some(w) = wake {
@@ -647,7 +642,7 @@ impl App {
         // A fresh profile has used no projects yet: Home lists none, as Desktop's
         // `usedProjectIDs` starts empty.
         let saved_projects = match &*self.source {
-            Source::Live { server, .. } => Some(crate::tabs::load_projects(&server.base).unwrap_or_default()),
+            Source::Live { server, .. } => Some(crate::tabs::load_projects_for_key(crate::servers::runtime::active(self), &server.base).unwrap_or_default()),
             Source::Fixture => None,
         };
         self.init_used_projects(saved_projects);
@@ -694,6 +689,8 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
             s.sync_catalogs(None);
         }
         super::onboarding::first_launch(s, tx);
+        #[cfg(not(target_arch = "wasm32"))]
+        super::drive::connected(s, tx);
         // The session open at last quit (see `restore`) subscribes like a click on its tab.
         if let Route::Session { id, server } = (*s.route).clone()
             && server == *crate::servers::runtime::active(s)
@@ -726,6 +723,9 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
     // those back from 111 to 214 ms after the process started (a real server, each read 1-2 ms),
     // so a session waiting on a permission showed its dock that late.
     s.list_unlisted_worktrees();
+    if let Route::Session { id, server } = (*s.route).clone() && server == *crate::servers::runtime::active(s) {
+        s.ensure_session_worktrees(&id, false);
+    }
     // What the server lists now is kept for the next launch's first frame, after this frame
     // and the next ones have drawn it (`launch::saved_write`).
     s.launch.saved_write = super::SavedWrite::Owed { at: *s.clock + super::SAVED_WRITE_AFTER.as_secs_f64() };
@@ -765,4 +765,3 @@ pub(super) fn connect(s: &mut App, tx: &mut Tx) {
         crate::subagents::jobs::list(s, &id);
     }
 }
-

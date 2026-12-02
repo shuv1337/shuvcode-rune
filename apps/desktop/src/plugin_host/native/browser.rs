@@ -30,9 +30,13 @@ mod extensions;
 #[cfg(not(target_arch = "wasm32"))]
 mod devtools;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod github_pr;
+#[cfg(not(target_arch = "wasm32"))]
 mod history;
 #[cfg(not(target_arch = "wasm32"))]
 mod scope;
+#[cfg(not(target_arch = "wasm32"))]
+mod session_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod viewport;
 #[cfg(target_arch = "wasm32")]
@@ -78,7 +82,7 @@ pub fn build(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()> {
             };
             Ok(match scoped {
                 Some(sid) => app.workspace_panes.browser.session_tabs.get(&sid).map(|ids| ids.iter().copied().filter(|&id| app.workspace_panes.browser.host.tab(id).is_some()).collect()).unwrap_or_default(),
-                None => app.workspace_panes.browser.host.tabs().iter().map(|t| t.id).collect(),
+                None => app.workspace_panes.browser.host.tabs().iter().filter(|t| !super::embeds::is_embed_tab(app, t.id)).map(|t| t.id).collect(),
             })
         })?;
         let out = lua.create_table()?;
@@ -92,7 +96,9 @@ pub fn build(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         let scope = scope::TabScope::capture(lua);
         let found = with_app("Browser:Get", |app| {
             Ok(id.parse::<u64>().ok().filter(|&id| {
-                app.workspace_panes.browser.host.tab(id).is_some() && scope.check_tab(app, id, false).is_ok()
+                !super::embeds::is_embed_tab(app, id)
+                    && app.workspace_panes.browser.host.tab(id).is_some()
+                    && scope.check_tab(app, id, false).is_ok()
             }))
         })?;
         match found {
@@ -217,6 +223,7 @@ pub fn build(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()> {
     })?;
     chrome::service_methods(lua, t)?;
     history::service_methods(lua, vmx, t)?;
+    session_links::service_methods(lua, vmx, t)?;
     cookies::service_methods(lua, vmx, t)?;
     extensions::service_methods(lua, vmx, t)?;
     let raw: Function = vmx.asyncs.raw_get("Browser.OpenAsync")?;
@@ -258,10 +265,15 @@ fn open(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
             let url = if spec.url.trim().is_empty() { "about:blank" } else { spec.url.as_str() };
             let candidate = browser_pane::with_scheme(url);
             let driver = scope.driver(s);
-            // The person opens a blank tab from the browser's own chrome (the Browser launcher, New
-            // tab): opening the browser here takes it back from another window that holds the
-            // session (`packages/gui-plugins/src/browser/model.ts` `open`).
-            if driver.is_none() && url == "about:blank" && let Some(sid) = &sid {
+            let target_pane = match spec.pane.as_deref() {
+                Some("side") => Some(crate::panels::SessionPane::Side),
+                Some("split") => Some(crate::panels::SessionPane::Split),
+                Some("bottom") => Some(crate::panels::SessionPane::Bottom),
+                _ => None,
+            };
+            // Opening a page from the browser's own chrome (New tab bar, Recent pages, shortcut)
+            // takes the session's browser back from another window (`model.ts:868`, opencode#66818).
+            if driver.is_none() && scope.is_builtin_browser && let Some(sid) = &sid {
                 crate::surfaces::browser::rpc::person_came(s, sid);
             }
             // Third-party plugins may never mint preview/artifact grants (`notes/review-rd281.md` §9).
@@ -274,7 +286,7 @@ fn open(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
                 let refused_id = s.open_refused_browser_tab(
                     sid.as_deref(),
                     "browser.address.web",
-                    None,
+                    target_pane,
                     spec.background != Some(true),
                 );
                 if let Some(driver) = driver {
@@ -285,12 +297,12 @@ fn open(lua: &Lua, a: MultiValue, done: Completer) -> mlua::Result<()> {
                 s.open_new_controlled_browser_tab_for_session(
                     sid.as_deref(),
                     url,
-                    None,
+                    target_pane,
                     spec.background != Some(true),
                     driver,
                 )
             } else {
-                s.open_new_browser_tab_for_session(sid.as_deref(), url, None, spec.background != Some(true))
+                s.open_new_browser_tab_for_session(sid.as_deref(), url, target_pane, spec.background != Some(true))
             };
             done.complete(Data::String(id.to_string()));
         }));
@@ -428,10 +440,14 @@ fn tab_methods(lua: &Lua) -> mlua::Result<Table> {
         lua.create_function(|lua, this: Table| {
             read_tab(lua, &this, "BrowserTab:Refusal", |app, id| {
                 // The engine and the address check know no workspace roots (files open as previews),
-                // so a session that offers its workspace gets the workspace wording here.
+                // so translate refusal codes to match what this session's folder actually allows.
                 Ok(app.workspace_panes.browser.host.tab(id).and_then(|t| t.refusal.clone()).map(|code| {
-                    if code == "browser.address.web" && app.browser_offers_workspace(app.browser_tab_session(id)) {
+                    let sid = app.browser_tab_session(id);
+                    let offers = app.browser_offers_workspace(sid);
+                    if code == "browser.address.web" && offers {
                         "browser.address.workspace".to_owned()
+                    } else if code == "browser.address.workspace" && !offers {
+                        app.broad_workspace_refusal(sid).map_or("browser.address.web", browser_pane::policy::Refusal::code).to_owned()
                     } else {
                         code
                     }
@@ -483,6 +499,14 @@ fn tab_methods(lua: &Lua) -> mlua::Result<Table> {
             lua.create_function(move |lua, this: Table| {
                 later(lua, &this, "BrowserTab", move |s, id, _| {
                     if name != "Stop" { s.workspace_panes.browser.host.clear_refusal(id); }
+                    if name == "Reload" {
+                        s.workspace_panes.browser.proxy_wake_tried.remove(&id);
+                        if s.workspace_panes.browser.host.tab(id).is_some_and(|t| t.residency().is_hibernated()) {
+                            s.wake_browser_tab(id, s.active_browser_tab_id() == Some(id));
+                            return;
+                        }
+                        s.ensure_preview_binding(id);
+                    }
                     let host = &mut s.workspace_panes.browser.host;
                     match name {
                         "Back" => host.back(id),
@@ -596,7 +620,8 @@ pub fn version(app: &App) -> u64 {
     app.workspace_panes.browser.app_icons.finished().hash(&mut h);
     app.workspace_panes.browser.app_icons.sources.generation().hash(&mut h);
     app.workspace_panes.browser.cookies.counted().hash(&mut h);
-    for t in app.workspace_panes.browser.host.tabs() {
+    github_pr::generation().hash(&mut h);
+    for t in app.workspace_panes.browser.host.tabs().iter().filter(|t| !super::embeds::is_embed_tab(app, t.id)) {
         if let Some(d) = &t.device { (&d.preset, d.width, d.height, d.scale.map(f32::to_bits)).hash(&mut h); }
         (t.id, &t.url, &t.title, t.loading, t.can_go_back, t.can_go_forward, t.zoom.to_bits(), t.inspecting, &t.load_error, &t.favicon, &t.refusal, t.rejected).hash(&mut h);
         (t.cursor as u8).hash(&mut h);
@@ -606,7 +631,7 @@ pub fn version(app: &App) -> u64 {
         // A download's step or end: `BrowserTab:Files` reads them.
         t.files.iter().for_each(|f| (&f.id, f.bytes, f.state as u8, &f.error).hash(&mut h));
     }
-    app.workspace_panes.browser.host.focused_tab_id().hash(&mut h);
+    app.workspace_panes.browser.host.focused_tab_id().filter(|&id| !super::embeds::is_embed_tab(app, id)).hash(&mut h);
     app.workspace_panes.browser.overlay.hash_state(&mut h);
     app.workspace_panes.browser.openers.unnamed_ids_sorted().hash(&mut h);
     {
@@ -624,7 +649,14 @@ pub fn version(app: &App) -> u64 {
     // Only the composer's focus: a region reading the composer would build again per keystroke.
     // The side region passes it in (`panels::view::side_region`).
     let side = app.kernel.slots.get(&crate::panels::SIDE);
-    (rune::Tracked::untracked(&app.composer).focused, side.focus.is_focused(), format!("{:?}", side.active_pane_focus), app.active_browser_tab_id()).hash(&mut h);
+    (
+        rune::Tracked::untracked(&app.composer).focused,
+        side.focus.is_focused(),
+        format!("{:?}", side.active_pane_focus),
+        app.active_browser_tab_id(),
+        super::super::editors::plugin_focused(app, "browser"),
+    )
+        .hash(&mut h);
     app.panel_session_id().and_then(|sid| side.sessions.get(sid)).map(|st| st.visibility.open()).hash(&mut h);
     h.finish()
 }
@@ -638,7 +670,7 @@ pub fn pages(app: &App, include_find: bool) -> Vec<(String, u64)> {
         .host
         .tabs()
         .iter()
-        .filter(|t| include_find || scope::tab_visible_to_third_party(app, t.id))
+        .filter(|t| !super::embeds::is_embed_tab(app, t.id) && (include_find || scope::tab_visible_to_third_party(app, t.id)))
         .map(|t| {
             let mut h = std::hash::DefaultHasher::new();
             (&t.url, &t.title, t.loading, t.preview.map(|p| p as u8), &t.refusal, t.rejected, &t.favicon, app.browser_tab_unnamed(t.id)).hash(&mut h);
@@ -664,6 +696,9 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
     cx::with_app(|app| {
         cx::read(Dep::Browser);
         let id = handle_field(a, "tab", "Id").and_then(|s| s.parse::<u64>().ok()).ok_or("ui.browserSurface needs a page from the Browser service")?;
+        if super::embeds::is_embed_tab(app, id) {
+            return Err("ui.browserSurface cannot display plugin embed tabs".into());
+        }
         let pal = p(a);
         let surface = crate::browser::view::surface(app, &pal, id, app.plugins.panel_scale.get()).unwrap_or_else(|| col().key("browser-no-page").grow(1.0).w_full());
         let surface = viewport::frame(a, app, id, surface);
@@ -683,6 +718,7 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         let answer = match app.workspace_panes.browser.host.take_cdp_response(request) {
             Some(Ok(v)) => map([("result", json_to_data(&v))]),
             Some(Err(e)) => map([("error", Data::String(e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string())))]),
+            None if !app.workspace_panes.browser.host.has_live_sidecar() => map([("error", Data::String(not_running(&app.workspace_panes.browser.host.status())))]),
             None if app.workspace_panes.browser.devtools.get(&request).is_some_and(|p| p.deadline <= now) => map([("error", Data::String("Browser command timed out".into()))]),
             None => continue,
         };
