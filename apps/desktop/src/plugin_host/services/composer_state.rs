@@ -15,38 +15,9 @@ use crate::{App, Route};
 
 const MAX_GHOST_CHARS: usize = 200;
 
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GhostTextOptions {
-    pub kind: Option<spec::GhostTextKind>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerFileAttachmentSpec {
-    pub path: String,
-    pub start_line: Option<i64>,
-    pub stop_line: Option<i64>,
-    pub comment: Option<String>,
-    pub preview: Option<String>,
-    pub origin: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerNoteAttachmentSpec {
-    pub text: String,
-    pub title: Option<String>,
-    pub href: Option<String>,
-    pub origin: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComposerAttachmentPatch {
-    pub comment: Option<String>,
-    pub preview: Option<String>,
-}
+pub use opencode_plugin_spec::{
+    ComposerAttachmentPatch, ComposerFileAttachmentSpec, ComposerNoteAttachmentSpec,
+};
 
 /// Monotonic id generator for plugin-created composer attachments.
 static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -226,7 +197,7 @@ pub fn ghost_version(app: &App) -> u64 {
 }
 
 /// Maps plugin attachment string ids to `(owner_plugin, Pending.key)` and tracks same-turn
-/// queued attach/detach requests so chained Luau calls return accurate booleans while enforcing
+/// queued attach/detach requests so chained plugin calls return accurate booleans while enforcing
 /// strict plugin ownership isolation.
 #[derive(Default)]
 pub struct ComposerAttachmentStore {
@@ -458,7 +429,7 @@ pub fn apply_send_attachment(app: &mut App, plugin: &str, id: String, tx: &mut T
         .and_then(|q| q.comment.file())
         .and_then(|f| f.id.clone());
     tx.instant();
-    if app.send_comment(key, false, tx).is_some() {
+    if app.send_comment(key, false, None, tx).is_some() {
         if let (Some(lc_id), Some(sid)) = (linked_lc_id, app.active_session_id().map(str::to_owned)) {
             crate::line_comments::remove_line_comment(app, &sid, &lc_id);
         }

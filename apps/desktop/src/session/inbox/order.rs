@@ -4,7 +4,7 @@
 //! (`view::inbox`, a virtual list): each row is its server and session, and its card reads the
 //! rest live (`App::inbox_entry_of`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -58,6 +58,13 @@ pub struct Shown {
     pub key: String,
 }
 
+impl Shown {
+    /// The row's navigation key (`Entry::key`), without the `ib-` card prefix.
+    pub fn uid(&self) -> &str {
+        self.key.strip_prefix("ib-").unwrap_or(&self.key)
+    }
+}
+
 /// The rows, grouped in order, and what shows around them.
 #[derive(Debug, Default, PartialEq)]
 pub struct Order {
@@ -96,11 +103,41 @@ impl Order {
             // Collapsed Archived still shows the selected session (`inbox.tsx:188-196`, `opencode#67280`).
             Group::Archived if !folds.archived => self.selected_archived.into_iter().collect(),
             Group::Current => {
-                let folded = |at: &usize| !self.shows(Group::Recent, folds).contains(at) && !self.shows(Group::Archived, folds).contains(at);
-                range.chain(self.open.filter(folded)).collect()
+                let r = &self.groups[Group::Recent as usize];
+                let recent_end = if folds.recent { r.end } else { r.end.min(r.start + self.pinned + RECENT_LIMIT) };
+                let shown_elsewhere = |&at: &usize| {
+                    (r.start..recent_end).contains(&at)
+                        || if folds.archived { self.groups[Group::Archived as usize].contains(&at) } else { self.selected_archived == Some(at) }
+                };
+                range.chain(self.open.filter(|at| !shown_elsewhere(at))).collect()
             }
             _ => range.collect(),
         }
+    }
+
+    /// Visible inbox row UIDs (drafts followed by each shown group's `Entry::key`) in exact
+    /// top-to-bottom display order, matching `view::inbox::items` and the Working shelf.
+    pub fn visible_uids(&self, ui: crate::restore::InboxUi, drafts: &[String]) -> Vec<String> {
+        let folds = Folds::from(ui);
+        let mut out = Vec::with_capacity(drafts.len() + self.rows.len());
+        out.extend(drafts.iter().cloned());
+        let mut push_group = |g: Group| {
+            out.extend(self.shows(g, folds).into_iter().map(|at| self.rows[at].uid().to_owned()));
+        };
+        push_group(Group::Current);
+        push_group(Group::Needs);
+        push_group(Group::Recent);
+        match ui.working_placement {
+            crate::restore::WorkingPlacement::Inline => {
+                push_group(Group::Working);
+                push_group(Group::Archived);
+            }
+            crate::restore::WorkingPlacement::Shelf => {
+                push_group(Group::Archived);
+                push_group(Group::Working);
+            }
+        }
+        out
     }
 
     /// Nothing to list, Working included.
@@ -148,7 +185,7 @@ pub fn inbox_successor(keys: &[String], key: &str, available: impl Fn(&str) -> b
 }
 
 fn shown(e: &Entry<'_>) -> Shown {
-    Shown { server: e.server.clone(), id: e.session.id.clone(), directory: e.session.directory.clone(), working: e.status == crate::inbox_model::InboxStatus::Working, key: format!("ib-{}", e.key()) }
+    Shown { server: e.server.clone(), id: e.session.id.to_string(), directory: e.session.directory.clone(), working: e.status == crate::inbox_model::InboxStatus::Working, key: format!("ib-{}", e.key()) }
 }
 
 thread_local! {
@@ -158,7 +195,20 @@ thread_local! {
 /// The order last read, and what it was read from.
 
 #[derive(Default)]
-pub struct Kept(RefCell<Option<(u64, Rc<Order>)>>);
+pub struct Kept {
+    order: RefCell<Option<(u64, Rc<Order>)>>,
+    shown: Cell<Option<ShownInputs>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShownInputs {
+    generation: u64,
+    ui: crate::restore::InboxUi,
+    surface: crate::tabs::actions::NavSurface,
+    // Draft membership depends on tabs, parked drafts, live composer contents, and server
+    // visibility: use their tracked owners rather than allocating the draft IDs to compare.
+    versions: [u64; 9],
+}
 
 impl App {
     /// Snapshots the inbox's visible row order while the open session is non-archived and visible,
@@ -166,6 +216,23 @@ impl App {
     /// (`packages/app/src/shell/titlebar/inbox.tsx:212-248`, `opencode#66558`).
     pub(crate) fn record_inbox_shown(&mut self) {
         if self.tab_layout() != crate::layout_state::TabLayout::Inbox {
+            return;
+        }
+        let inputs = ShownInputs {
+            generation: self.inbox_order().generation,
+            ui: self.kernel.slots.get(&crate::restore::RESTORE).inbox,
+            surface: self.nav_surface(),
+            versions: [
+                Tracked::version(&self.route), Tracked::version(&self.tabs),
+                self.kernel.slots.version(&crate::restore::RESTORE),
+                Tracked::version(&self.composer), Tracked::version(self.composer_ext.attach.queue_tracked()),
+                self.kernel.slots.version(&crate::quote::QUOTE),
+                self.kernel.slots.version(&crate::projects::HOME_STATE),
+                Tracked::version(&self.settings), self.project_state.state_version(),
+            ],
+        };
+        let kept = &self.sidebar_inbox.state_untracked().order.shown;
+        if kept.replace(Some(inputs)) == Some(inputs) {
             return;
         }
         let Some(current) = self.nav_current() else { return };
@@ -183,9 +250,15 @@ impl App {
         if archived && self.sidebar_inbox.shown.as_ref().is_some_and(|(k, _)| k == &current) {
             return;
         }
-        self.sidebar_inbox.shown = Some((current, keys));
+        if self.sidebar_inbox.state_untracked()
+            .shown
+            .as_ref()
+            .is_none_or(|(k, ks)| *k != current || *ks != keys)
+        {
+            self.sidebar_inbox.shown = Some((current, keys));
+        }
         let card_order = super::focus::visible_card_keys(self);
-        self.sidebar_inbox.focus.note_order(card_order);
+        self.inbox_focus.note_order(card_order);
     }
 
     /// Picks the inbox successor row after `gone` (sessions on `server`) left the list
@@ -203,7 +276,9 @@ impl App {
             return None;
         }
         let visible: std::collections::HashSet<String> = self.nav_order().into_iter().collect();
-        inbox_successor(shown_keys, shown_key, |k| visible.contains(k) && !is_gone(k))
+        inbox_successor(shown_keys, shown_key, |k| {
+            visible.contains(k) && !is_gone(k) && !self.tab(k).is_some_and(crate::tabs::Tab::is_draft)
+        })
     }
 
     /// Handles server-pushed `session.archived` / `session.deleted` removals in Inbox layout:
@@ -248,17 +323,33 @@ impl App {
         false
     }
 
+    /// Whether the inbox shows root session `id` of `server` on its Working shelf: Working is
+    /// placed there and the session is in `inbox_sections`' Working group (running, and not
+    /// archived, pinned or an automation's). One session's lookup rather than the whole order, so
+    /// the tab strip can ask in any layout.
+    pub(crate) fn inbox_on_shelf(&self, server: &ServerKey, id: &str) -> bool {
+        if self.kernel.slots.get(&crate::restore::RESTORE).inbox.working_placement != crate::restore::WorkingPlacement::Shelf {
+            return false;
+        }
+        if crate::tabs::pins::state(self).doc.is_pinned(&crate::tabs::pins::PinRef::new(server.clone(), id)) {
+            return false;
+        }
+        self.inbox_entry_of(server, id).is_some_and(|e| {
+            e.status == crate::inbox_model::InboxStatus::Working && e.session.archived.is_none() && !crate::view::is_automation(&e.session.title)
+        })
+    }
+
     /// The inbox's rows in order (`inbox_sections`), read again only when something they're read
     /// from changed.
     pub fn inbox_order(&self) -> Rc<Order> {
         let key = self.inbox_order_key();
-        if let Some((k, order)) = &*self.sidebar_inbox.order.0.borrow()
+        if let Some((k, order)) = &*self.sidebar_inbox.order.order.borrow()
             && *k == key
         {
             return order.clone();
         }
         let order = Rc::new(Order::of(self, &self.inbox_sections_with(true, true)));
-        *self.sidebar_inbox.order.0.borrow_mut() = Some((key, order.clone()));
+        *self.sidebar_inbox.order.order.borrow_mut() = Some((key, order.clone()));
         order
     }
 

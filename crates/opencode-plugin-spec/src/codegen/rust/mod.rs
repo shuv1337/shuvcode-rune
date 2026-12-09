@@ -1,8 +1,13 @@
-//! `src/generated/*.rs`: the host's Rust view of the contract. Enums and records decode Luau
-//! values through serde (any runtime's serde bridge, such as `mlua::LuaSerdeExt`), and the node
+//! `src/generated/*.rs`: the host's Rust view of the contract. Enums and records decode plugin
+//! values through serde (any runtime's serde bridge), and the node
 //! tables let the host read `ui.*` props by key without building intermediate values.
 
+mod bindings;
+mod record_codecs;
+mod service_meta;
 mod types;
+
+pub use bindings::{runtime_files, validate_field_decode, validate_handle_type, validate_service_bindings};
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -21,11 +26,13 @@ pub fn files(c: &Contract) -> Result<Vec<(String, String)>, String> {
         ("mod.rs".to_owned(), module()),
         ("tokens.rs".to_owned(), tokens(c)),
         ("enums.rs".to_owned(), enums(c)),
-        ("specs.rs".to_owned(), records(c, "Contribution specs and the records nested in them.", &spec_types)?),
-        ("data.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 1).", data_a)?),
-        ("data_ext.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 2).", data_b)?),
+        ("handles.rs".to_owned(), handles(c)),
+        ("specs.rs".to_owned(), records(c, "Contribution specs and the records nested in them.", &spec_types, false)?),
+        ("data.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 1).", data_a, true)?),
+        ("data_ext.rs".to_owned(), records(c, "Data the host and plugins pass each other (part 2).", data_b, true)?),
         ("nodes.rs".to_owned(), nodes(c)),
         ("registry.rs".to_owned(), registry(c)),
+        ("services.rs".to_owned(), service_meta::service_meta(c)?),
         ("manifest.rs".to_owned(), manifest(c)?),
     ])
 }
@@ -39,11 +46,11 @@ fn head(o: &mut Out, doc: &str) {
 fn module() -> String {
     let mut o = Out::default();
     head(&mut o, "The contract's generated Rust types.");
-    for m in ["data", "data_ext", "enums", "manifest", "nodes", "registry", "specs", "tokens"] {
+    for m in ["data", "data_ext", "enums", "handles", "manifest", "nodes", "registry", "services", "specs", "tokens"] {
         o.line(&format!("mod {m};"));
     }
     o.blank();
-    for m in ["data", "data_ext", "enums", "manifest", "nodes", "registry", "specs", "tokens"] {
+    for m in ["data", "data_ext", "enums", "handles", "manifest", "nodes", "registry", "services", "specs", "tokens"] {
         o.line(&format!("pub use {m}::*;"));
     }
     o.finish()
@@ -99,6 +106,31 @@ fn enums(c: &Contract) -> String {
     o.finish()
 }
 
+fn handles(c: &Contract) -> String {
+    let mut o = Out::default();
+    head(&mut o, "Opaque numeric handles and host-object marker types.");
+    let has_opaque = c.types.iter().any(|t| t.rust && t.kind == TypeKind::Opaque);
+    if has_opaque {
+        o.line("use serde::{Deserialize, Serialize};");
+    }
+    for t in c.types.iter().filter(|t| t.rust && t.kind == TypeKind::Opaque) {
+        if t.rust_repr.as_deref() == Some("u32") {
+            o.blank();
+            o.line(&format!("/// {}", t.doc));
+            o.line("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]");
+            o.line("#[serde(transparent)]");
+            o.line(&format!("pub struct {}(pub u32);", t.name));
+        }
+    }
+    for t in c.types.iter().filter(|t| t.rust && t.kind == TypeKind::Object) {
+        o.blank();
+        o.line(&format!("/// {}", t.doc));
+        o.line("#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]");
+        o.line(&format!("pub struct {};", t.name));
+    }
+    o.finish()
+}
+
 /// Contribution specs, and the records only they hold.
 fn spec_records(c: &Contract) -> HashSet<&str> {
     let mut set: HashSet<&str> = c.contributions.iter().map(|k| k.spec.as_str()).collect();
@@ -120,7 +152,7 @@ fn spec_records(c: &Contract) -> HashSet<&str> {
     set
 }
 
-fn records(c: &Contract, doc: &str, list: &[&TypeDef]) -> Result<String, String> {
+fn records(c: &Contract, doc: &str, list: &[&TypeDef], exhaustive: bool) -> Result<String, String> {
     let mut o = Out::default();
     head(&mut o, doc);
     o.line("#![allow(unused_imports)]");
@@ -137,14 +169,16 @@ fn records(c: &Contract, doc: &str, list: &[&TypeDef]) -> Result<String, String>
         o.line(&format!("/// {}", t.doc));
         o.line("#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]");
         o.line("#[serde(rename_all = \"camelCase\")]");
-        o.line("#[non_exhaustive]");
+        if !exhaustive {
+            o.line("#[non_exhaustive]");
+        }
         o.line(&format!("pub struct {} {{", t.name));
         let (mut data, mut callbacks, mut handles) = (Vec::new(), Vec::new(), Vec::new());
         for f in c.fields_of(t) {
             match types::field(c, &f.ty).map_err(|e| format!("{}.{}: {e}", t.name, f.name))? {
                 RustField::Data(ty) => {
                     o.line(&format!("    /// {}", f.doc));
-                    // An empty Luau table arrives as an empty map: list fields take it.
+                    // Accept either a JSON array or an empty object for list fields.
                     if ty.starts_with("Vec<") {
                         o.line("    #[serde(deserialize_with = \"crate::lenient::seq\")]");
                     } else if ty.starts_with("Option<Vec<") {
@@ -314,7 +348,7 @@ fn registry(c: &Contract) -> String {
     o.line("}");
     o.blank();
     o.line("string_enum! {");
-    o.line("    /// A host service, by the name `ctx:GetService` takes.");
+    o.line("    /// A host service, by the name `ctx.GetService` takes.");
     o.line("    pub enum ServiceName {");
     for s in &c.services {
         o.line(&format!("        /// {}", s.doc));

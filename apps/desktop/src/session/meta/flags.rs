@@ -138,8 +138,11 @@ impl LocationFlags {
             Event::ConfigUpdated { server, raw_dir: Some(raw) } => {
                 self.entries.contains_key(&self.resolve_key(server, Some(raw))) || self.any(server, pending)
             }
-            Event::ConfigUpdated { server, raw_dir: None } | Event::ServerReconnected(server) | Event::ConnectionReplaced(server) => {
+            Event::ConfigUpdated { server, raw_dir: None } | Event::ConnectionReplaced(server) => {
                 self.any(server, active)
+            }
+            Event::ServerReconnected(server) => {
+                self.shown.contains_key(server) || self.any(server, active)
             }
             Event::LocationShutdown { server, raw_dir } => {
                 self.entries.contains_key(&self.resolve_key(server, Some(raw_dir))) || self.any(server, pending)
@@ -267,11 +270,32 @@ fn step(state: &mut LocationFlags, event: Event, now: f64) -> Vec<Effect> {
             }
             keys.into_iter().map(|key| state.refresh(key)).collect()
         }
-        Event::ConfigUpdated { server, raw_dir: None } | Event::ServerReconnected(server) => {
+        Event::ConfigUpdated { server, raw_dir: None } => {
             // Refetch active entries, keeping their last values meanwhile; Dormant entries stay
             // untouched so an evicted location is not booted again (`solid-flag.test.ts:95-113`).
             let keys = state.keys(&server, |e| !matches!(e, FlagEntry::Dormant(_)));
             keys.into_iter().map(|key| state.refresh(key)).collect()
+        }
+        Event::ServerReconnected(server) => {
+            // After a server restart/reconnect, refresh the currently shown location (even if
+            // previously parked `Dormant`) and park off-screen locations into `Dormant` so
+            // background tab directories do not boot cold server Locations.
+            let shown = state.shown.get(&server).cloned();
+            let mut effects = Vec::new();
+            for key in state.keys(&server, |e| !matches!(e, FlagEntry::Dormant(_))) {
+                if shown.as_ref() != Some(&key)
+                    && let Some(entry) = state.entries.remove(&key)
+                {
+                    state.entries.insert(key, FlagEntry::Dormant(entry.take_previous()));
+                }
+            }
+            if let Some(key) = shown {
+                if let Some(FlagEntry::Pending { shut, .. }) = state.entries.get_mut(&key) {
+                    shut.clear();
+                }
+                effects.push(state.refresh(key));
+            }
+            effects
         }
         Event::LocationShutdown { server, raw_dir } => {
             let key = state.resolve_key(&server, Some(&raw_dir));
@@ -352,10 +376,15 @@ fn apply(s: &mut App, event: Event, tx: Option<&mut rune::Tx>) {
 
 /// Polls flag loading (and backoff retries) for the routed location on the active live server.
 pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx) -> bool {
-    if !matches!(&*s.source, Source::Live { requests: Some(_), .. }) || s.settings_open() {
+    if !matches!(&*s.source, Source::Live { requests: Some(_), .. }) {
         return false;
     }
     let server = crate::servers::runtime::active(s).clone();
+    if s.settings_open() {
+        // Settings > Secrets is gated on the server's default-location `env_secrets` flag.
+        apply(s, Event::Ensure { server, raw_dir: None }, Some(tx));
+        return false;
+    }
     let raw_dir = match &*s.route {
         Route::Session { id, server: routed } => {
             if *routed != server {
@@ -453,4 +482,29 @@ pub(crate) fn flag(s: &App, session: &str, name: &str) -> bool {
 /// The server's `full_codemode` flag (`packages/app/src/session/timeline/message-timeline.tsx:126`).
 pub(crate) fn full_codemode(s: &App, session: &str) -> bool {
     flag(s, session, "full_codemode")
+}
+
+/// State of boolean flag `name` at `server`'s default location: `None` while loading,
+/// `Some(enabled)` once loaded (matches `createEnvSecretsEnabled` / `flags.list() !== undefined`).
+pub(crate) fn server_flag_state(s: &App, server: &ServerKey, name: &str) -> Option<bool> {
+    let store = s.kernel.slots.get(&FLAGS);
+    let key = store.resolve_key(server, None);
+    let map = store.entries.get(&key).and_then(FlagEntry::map)?;
+    Some(map.get(name).copied().unwrap_or(false))
+}
+
+/// The server's opt-in `env_secrets` flag at the active composer's workspace directory
+/// (`packages/app/src/secrets/enabled.ts`).
+pub(crate) fn env_secrets_for_composer(s: &App) -> bool {
+    let dir = s.composer_directory();
+    let raw = (!dir.is_empty()).then_some(dir.as_str());
+    let server = crate::servers::runtime::active(s);
+    let store = s.kernel.slots.get(&FLAGS);
+    let key = store.resolve_key(server, raw);
+    store
+        .entries
+        .get(&key)
+        .and_then(FlagEntry::map)
+        .and_then(|m| m.get("env_secrets").copied())
+        .unwrap_or(false)
 }

@@ -40,7 +40,7 @@ pub fn parse_service_json(text: &str) -> Option<LocalService> {
     // any host its own `service.json` names is accepted (the file is the user's, mode 0600).
     let host = match raw_host.trim() {
         "" | "0.0.0.0" | "localhost" | "127.0.0.1" => "127.0.0.1",
-        "::1" | "[::1]" => "[::1]",
+        "::" | "[::]" | "::1" | "[::1]" => "[::1]",
         h if !h.contains(['/', '@', ' ']) => h,
         _ => return None,
     };
@@ -56,7 +56,7 @@ pub fn parse_service_json(text: &str) -> Option<LocalService> {
 /// The files to try, in order, from an environment lookup (see the module docs).
 fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = rune::dirs::home_from(&var);
+    let home = rune_core::dirs::home_from(&var);
     let xdg = |k: &str, fallback: &[&str]| set(k).or_else(|| Some(fallback.iter().fold(home.clone()?, |p, part| p.join(part))));
     let local = var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_some_and(|c| c == "local");
     let registration = if local { "service-local.json" } else { "service.json" };
@@ -111,8 +111,11 @@ pub fn password_for_base(base: &str) -> Option<String> {
     if svc.base == base.trim_end_matches('/') {
         return svc.password;
     }
+    // shuv1337 fork: a port alias only matches when both bases are loopback, so a Tailscale
+    // registration's password never goes to `DEFAULT_SERVER` on fallback.
     let port = local_port(base)?;
-    (svc.port == port).then_some(svc.password).flatten()
+    let svc_port = local_port(&svc.base)?;
+    (svc_port == port).then_some(svc.password).flatten()
 }
 
 /// The passwords a page was handed for its servers (`?password=` in its address), by base: a
@@ -135,10 +138,14 @@ fn page_password(base: &str) -> Option<String> {
     PAGE_PASSWORDS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(b, _)| b == base).map(|(_, p)| p.clone())
 }
 
-/// Whether `server`, which accepts connections, answers as OpenCode's server.
+/// Whether `server`, which accepts connections, answers as OpenCode's server
+/// (`packages/client/src/service-probe.ts:39-90`).
 #[cfg(not(target_arch = "wasm32"))]
 fn answers(server: &Server) -> bool {
-    server.get_json("/api/info", None, std::time::Duration::from_millis(500)).is_ok()
+    server
+        .get_json("/api/info", None, std::time::Duration::from_millis(500))
+        .ok()
+        .is_some_and(|(v, _)| crate::servers::probe::ServerInfo::from_json(&v).is_some())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

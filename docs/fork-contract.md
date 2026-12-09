@@ -14,7 +14,7 @@ change and upstream merge.
 | --- | --- |
 | Upstream repository | `https://github.com/anomalyco/opencode-rune` (`upstream/dev`) |
 | Upstream base at fork | `99459a2c` (`Upstream ledger round 133: official to 8ec08f4913 (#1339)`) |
-| Last synced upstream commit | `4e9ee033df` (`Upstream ledger round 411`) |
+| Last synced upstream commit | `e38782c48b` (`fix(activity): show downstream model-maker icons and open background scripts (#3088)`) |
 | Fork repository | `https://github.com/shuv1337/shuvcode-rune` (`origin/dev`) |
 | Default branch | `dev` |
 | License | MIT (`LICENSE`, `THIRD_PARTY_NOTICES.md`) |
@@ -77,7 +77,7 @@ and merges cleanly with `upstream/dev`:
   alongside `shuvcode-rune://`.
 - **Upstream Rune pin**: All `anomalyco/rune` dependencies and patches in root
   `Cargo.toml` stay on the same pinned rev (`scripts/arch-check.sh`).
-- **Luau plugin contract & guardrails**: `crates/opencode-plugin-spec/contract.json`
+- **Plugin contract & guardrails**: `crates/opencode-plugin-spec/contract.json`
   and `scripts/cursor-allow.txt`.
 
 ### 3. Provenance (Preserved)

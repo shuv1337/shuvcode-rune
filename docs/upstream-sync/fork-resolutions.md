@@ -4,8 +4,9 @@ Run `scripts/fork-sync-triage.sh` from the fork checkout before a sync. It
 fetches both remotes and reports the exact input commits, conflict paths, Rune
 pin ancestry, and fork-boundary result for the raw merge preview as JSON.
 `noop` means there is nothing to merge; `clean` means the preview and
-boundary check passed. `mechanical` is limited to the known files below, and
-`rust-semantic` covers other conflicts. Theme or settings conflicts, a failing
+boundary check passed. `mechanical` is limited to `Cargo.toml`, `Cargo.lock`, `README.md`,
+`package-linux.sh`, `boot.rs` and `export_logs.rs`, and `rust-semantic`
+covers other conflicts, including the other files below. Theme or settings conflicts, a failing
 fork-boundary check (including violations in unresolved hunks), and invalid
 or regressed Rune pins are `ui-semantic`. Rerun the boundary check after
 resolving conflicts; preflight does not replace the build gates.
@@ -17,7 +18,13 @@ resolving conflicts; preflight does not replace the build gates.
 | `apps/desktop/scripts/package-linux.sh` | Keep upstream packaging behavior and use `shuvcode-rune` for the packaged executable, desktop entry, application ID, icon, and package paths. Keep CLI bundling off by default. |
 | `apps/desktop/src/workspace/lifecycle/launch/boot.rs` | Preserve `rune::set_app_id("shuvcode-rune")` on Linux and use upstream's platform conditions for the embedded icon. |
 | `apps/desktop/src/workspace/system/export_logs.rs` | Use upstream's export logic with `Shuvcode (Rune)` in the manifest. |
-| `crates/opencode-ui/src/themes.rs` | Keep `BASE` (`oc-2`) first in the built-in picker and as the source of overlay tokens. Keep `DEFAULT` (`s2-dark`) for fresh profiles and missing themes. Include `shuvcode-themes.json` alongside upstream's assets and audit every new `DEFAULT` caller for which role it needs. |
+| `apps/desktop/scripts/build-app.sh` | Take upstream's build, PGO and packaging changes. Keep `Shuvcode (Rune)`, `dev.shuv.shuvcode-rune`, the `shuvcode-rune` URL scheme, the Info.plist strings, and `shuvcode-rune` in every `--version` comparison. |
+| `apps/installer/scripts/package.ps1` | Take upstream's packaging changes. Keep the `Shuvcode-Rune-…` artifact stem, `shuvcode-rune` in the `--version` check, and `OPENCODE_RUNE_BUNDLE_CLI -eq '1'` (CLI bundling off by default). |
+| `apps/desktop/src/lib.rs` | Keep the fork's `theme-warm` loop over `BASE` and `DEFAULT`, adopting upstream's `palette` signatures inside it. |
+| `crates/opencode-kit/src/local_service.rs` | Take upstream's loopback host arms, then keep the fork's non-loopback `h if !h.contains(['/', '@', ' '])` arm after them, the `shuvcode/` candidates ahead of `opencode/`, and the exact-base password match in `password_for_base`. |
+| `scripts/guardrails.sh`, `scripts/guardrails/run.mjs` | Keep every new upstream check and list `fork-boundary` last. |
+| Deleted upstream files | When upstream deletes a file carrying a fork edit, accept the deletion and port the edit to its successor. In the `e38782c48b` sync, `shell/diag/diagnostics.rs` became `shell/perf/` and `shell/diag/capture/`, so their `app` and `build_id` strings use `shuvcode-rune`. |
+| `crates/opencode-ui/src/themes.rs` | Keep `BASE` (`oc-2`) first in the built-in picker and as the source of overlay tokens. Keep `DEFAULT` (`s2-dark`) for fresh profiles and missing themes. Include `shuvcode-themes.json` alongside upstream's assets and audit every new `DEFAULT` caller for which role it needs: an upstream caller that means OpenCode's own theme (for example a story labelled `oc-2`) takes `BASE`, and a fallback name paired with `DEFAULT` is `S2Code Dark`. `crates/opencode-ui/src/theme_swatch.rs` carries an `s2-dark` row whose light band is `oc-2`'s. |
 
 With `rerere.enabled` and `rerere.autoupdate` set, Git can reuse resolutions on
 later merges. Inspect any reused resolutions and keep the upstream merge

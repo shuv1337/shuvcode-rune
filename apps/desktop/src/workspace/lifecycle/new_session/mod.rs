@@ -284,10 +284,10 @@ impl Starts {
 pub const FAILED: &str = "Couldn't start the session";
 
 impl App {
-    /// Shows session `id`, which the server is about to create in the new-session page's
-    /// folder with the toolbar's agent and model, as the open page. It switches at once, as any
-    /// session opens; the caller adds the prompt. The draft's id, or None when no draft showed.
-    fn show_start(&mut self, id: &str, directory: &str, tx: &mut Tx) -> Option<String> {
+    /// Prepares session `id`'s provisional metadata and promotes the open draft tab before
+    /// registering the start in `queue.starts` and routing to it via `open_now`. Returns the
+    /// draft's id, or None when no draft showed.
+    fn prepare_start(&mut self, id: &str, directory: &str) -> Option<String> {
         let selection = self.selection();
         // The models the draft's agents were given go with the session
         // (`new-session/composer-adapter.ts` `choices: model.remembered()`).
@@ -300,30 +300,29 @@ impl App {
             created: *self.now_ms,
             updated: *self.now_ms,
             id: id.into(),
-            directory: directory.to_owned(),
-            agent: selection.agent,
-            model: selection.model,
+            directory: opencode_kit::model::intern_directory(directory),
+            agent: opencode_kit::model::intern_agent_opt(&selection.agent),
+            model: opencode_kit::model::intern_model_opt(selection.model),
             ..Default::default()
         };
-        info.project = self.project_for_session(&info).map(|p| p.id.clone()).unwrap_or_default();
+        info.project = self.project_for_session(&info).map(|p| opencode_kit::model::intern_project(&p.id)).unwrap_or_default();
         self.sessions.insert(0, info);
         // The draft's tab becomes the session's, where it stands.
-        let draft = self.promote_draft(id, directory);
-        self.open_now(id, tx);
-        draft
+        self.promote_draft(id, directory)
     }
 
     /// A start that can't journal (a fixture or a read-only window): the session shows, and a
     /// live one waits for the server's answer to the write already sent.
     pub(crate) fn start(&mut self, id: &str, tx: &mut Tx) {
         let directory = self.draft_dir().to_owned();
-        let draft = self.show_start(id, &directory, tx);
+        let draft = self.prepare_start(id, &directory);
         if self.live() {
             let held = self.unsent.latest_for_session(id).map(|pid| Held { id: pid.to_owned() });
             let due = *self.clock + SESSION_SECS;
             self.queue.starts.cancelled.remove(id);
             self.queue.starts.starts.insert(id.to_owned(), Start::Creating { directory, draft, created: false, held, reconcile: Reconcile::Idle, due });
         }
+        self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
     }
 
     /// Send on the new-session page, live: the session shows and its start runs its phases,
@@ -346,10 +345,11 @@ impl App {
             if !self.enqueue_prompt(sent, Write::StartAs { session: id.to_owned(), directory: directory.clone(), prompt }) {
                 return false;
             }
-            let draft = self.show_start(id, &directory, tx);
+            let draft = self.prepare_start(id, &directory);
             let due = *self.clock + SESSION_SECS;
             self.queue.starts.cancelled.remove(id);
             self.queue.starts.starts.insert(id.to_owned(), Start::Creating { directory, draft, created: false, held: Some(held), reconcile: Reconcile::Idle, due });
+            self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
             return true;
         }
         // Its row first: a start that has to wait keeps its words in the outbox from now on.
@@ -360,9 +360,12 @@ impl App {
         if !self.enqueue_prepared(sent, write) {
             return false;
         }
-        let draft = self.show_start(id, &directory, tx);
+        let draft = self.prepare_start(id, &directory);
         let now = *self.clock;
+        // Register in `queue.starts` before `open_with` so its pending-start guard skips
+        // server reads while the worktree or MCP setup is still running.
         let effects = self.queue.starts.step(id, Event::Begin { place, draft, held, toggling, now });
+        self.open_with(id, crate::session::meta::open::OpenCommit::KeepMotion, tx);
         self.start_effects(id, effects, tx);
         true
     }
@@ -517,11 +520,29 @@ impl App {
         if !self.queue.starts.take_cancelled(&info.id) {
             return false;
         }
-        let id = info.id.clone();
+        let id = info.id.to_string();
         if self.session(&id).is_none() {
             self.sessions.insert(0, info);
         }
         let _ = self.write_quiet(Write::Interrupt(id));
+        true
+    }
+
+    /// A late `Incoming::SendFailed` for a start the user already cancelled (or that timed out):
+    /// the create request may have reached the server before failing, leaving an empty session
+    /// behind; removing one the server never made is harmless
+    /// (`packages/app/src/new-session/composer-adapter.ts:198-226`, `opencode#68093`).
+    pub(crate) fn handle_cancelled_failed(&mut self, session: &str) -> bool {
+        if !self.queue.starts.take_cancelled(session) {
+            return false;
+        }
+        if self.session(session).is_none() {
+            let id = session.to_owned();
+            self.job(move |srv| {
+                let _ = srv.delete_session(&id);
+                Box::new(|_, _| {})
+            });
+        }
         true
     }
 
@@ -568,8 +589,7 @@ impl App {
 
     fn set_start_directory(&mut self, id: &str, directory: &str) {
         if let Some(info) = self.sessions.iter_mut().find(|s| s.id == id) {
-            info.directory.clear();
-            info.directory.push_str(directory);
+            info.directory = opencode_kit::model::intern_directory(directory);
         }
         let server = crate::servers::runtime::active(self).clone();
         let mut updated = false;
@@ -616,6 +636,7 @@ impl App {
             }
             self.note_tab_titles();
         }
+        crate::session_state::known(self, id, tx);
         if let Source::Live { requests: Some(r), .. } = &*self.source {
             if !had_info {
                 r.send(Request::Info(id.to_owned())).ok();
@@ -624,6 +645,14 @@ impl App {
                 r.send(Request::Session(id.to_owned())).ok();
             }
             r.send(Request::Inbox(id.to_owned())).ok();
+            self.list_children(id);
+            self.window_opened(id);
+            if let Some(dir) = self.session(id).map(|i| i.directory.clone()) {
+                crate::subagents::shells::list(self, &dir);
+                self.prefetch_review_vcs(&dir);
+            }
+            self.ensure_session_worktrees(id, false);
+            crate::subagents::jobs::list(self, id);
         }
         self.read_requests(id);
         self.open_page(id, tx);
@@ -656,7 +685,7 @@ impl App {
         });
         let on_session = self.route == Route::here(session.into());
         self.sessions.retain(|s| s.id != session);
-        self.transcripts.remove(session);
+        self.transcript_edits.remove(&mut self.transcripts, session);
         self.inboxes.remove(session);
         self.running.remove(session);
         let draft = draft.unwrap_or_else(crate::tabs::draft_id);
@@ -689,7 +718,7 @@ impl App {
                 let quotes = sent.prompt.map(|p| p.comments).unwrap_or_default();
                 if self.capture_draft(&draft).is_empty() {
                     let caret = sent.draft.text.len();
-                    self.apply_draft(&draft, crate::rewind::SavedDraft { entry: sent.draft, caret, files: sent.files, paths: sent.paths, quotes });
+                    self.apply_draft(&draft, crate::rewind::SavedDraft { entry: sent.draft, caret, files: sent.files, paths: sent.paths, context: Vec::new(), quotes });
                 }
             }
         } else if on_session

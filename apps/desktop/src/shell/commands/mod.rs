@@ -33,6 +33,8 @@ pub struct Command {
     pub title: &'static str,
     pub description: &'static str,
     pub slash: Option<&'static str>,
+    /// What its `/slash` argument completes as in the composer (`/cd` lists directories).
+    pub complete: Option<opencode_kernel::SlashComplete>,
     pub keys: Option<Bind>,
     /// A command's default chord when it has no static keymap entry (for example a plugin or
     /// `.keybind(...)` feature command).
@@ -116,6 +118,7 @@ impl App {
                         title: c.title_for(self),
                         description: c.description_text().unwrap_or(""),
                         slash: c.slash,
+                        complete: c.complete,
                         keys,
                         chord: if keys.is_some() { None } else { chord },
                         section: c.section.and_then(parse_section),
@@ -150,6 +153,7 @@ impl App {
         self.close_picker(false);
         self.search.focused = false;
         self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+        crate::panels::blur_side_focus(self);
         self.composer.focused = true;
         // ^L from the keys shows the prompt's ring; from the palette's pointer it doesn't.
         tx.focus("prompt", tx.by_keys());
@@ -236,8 +240,16 @@ fn reload(s: &mut App, _: &mut Tx) {
 }
 
 fn compact(s: &mut App, _: &mut Tx) {
-    let Some(id) = s.open_root_session() else { return };
-    s.write(Write::Compact(id));
+    let Some(session) = s.open_root_session() else { return };
+    // `packages/app/src/session/commands/use-session-commands.tsx:256-261`,
+    // `packages/client/src/solid/data.ts:1948-1972`: switch to the composer's selected model
+    // before compacting, and mint a client message id for the request.
+    let (_, model) = crate::pickers::PickerHost::picked_choice(s);
+    if let Some(m) = model.clone() {
+        s.composer_ext.pickers.note_switched(&session, m);
+    }
+    let id = opencode_kit::client::message_id();
+    s.write(Write::Compact { session, id, model });
 }
 
 fn toggle_sidebar(s: &mut App, tx: &mut Tx) {
@@ -286,6 +298,18 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
             .describe(opencode_i18n::key!("command.config.reload.description"))
             .slash("reload")
             .when(is_live),
+    );
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "secret.set",
+            opencode_i18n::key!("command.secret.set"),
+            order::SECRET_SET,
+            |s, tx| crate::session::composer::secrets::open_add(s, "", tx),
+        )
+        .describe(opencode_i18n::key!("command.secret.set.description"))
+        .slash("secret")
+        .slash_words(|s, args, tx| crate::session::composer::secrets::open_from_command(s, args, tx))
+        .when(|s| s.has_composer() && crate::session::meta::flags::env_secrets_for_composer(s)),
     );
     b.add_command(
         CommandEntry::<App>::from_key("session.compact", opencode_i18n::key!("command.session.compact"), order::COMPACT, compact)
@@ -386,4 +410,26 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
         order::LOGS_EXPORT,
         |s, _| s.export_logs(),
     ));
+    // Privacy-safe `.runecap` v1 diagnostic capture (`docs/diagnostic-capture.md`).
+    #[cfg(not(target_arch = "wasm32"))]
+    b.add_command(
+        CommandEntry::<App>::from_key(
+            "diag.save_capture",
+            opencode_i18n::key!("rune.command.diag.saveCapture"),
+            order::DIAG_SAVE_CAPTURE,
+            |s, _| s.save_diagnostic_capture(),
+        )
+        .describe(opencode_i18n::key!("rune.command.diag.saveCapture.description")),
+    );
+    b.add_command(
+        CommandEntry::<App>::new(
+            "perf.toggle",
+            "Toggle Performance",
+            order::PERF_TOGGLE,
+            crate::shell::perf::toggle,
+        )
+        .describe("Show or hide the live Performance monitor")
+        .section("general")
+        .keybind("mod+shift+f3"),
+    );
 }

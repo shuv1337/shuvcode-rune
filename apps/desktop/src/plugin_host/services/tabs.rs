@@ -1,66 +1,86 @@
-//! The `Tabs` Luau service (contract 1.14): lists, opens, focuses, closes, and reorders window
+//! The `Tabs` JS service (contract 1.14): lists, opens, focuses, closes, and reorders window
 //! tabs across all connected servers, matching official Desktop's `ctx.tabs`.
 
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use mlua::{FromLua, Lua, Table, Value};
 use opencode_kit::servers::ServerKey;
+use opencode_plugin_runtime::bindings::{Encoded, TypedVal, services::tabs as binding};
 use opencode_plugin_spec as spec;
 use rune::Tx;
-use rune_luau::Data;
 
 use super::session::server_id;
 use super::session_peer::{peer_root_of, resolve_server_key};
-use super::{lazy_signals, method, record, snapshot, with_app};
+use super::{HostCtx, JsResult, Val, arg_opt_decode, lazy_signals, method, spec_half, with_app};
+use crate::pickers::PickerHost as _;
 use crate::plugin_host::cx::{self, Dep, Request};
 use crate::plugin_host::vm::Vmx;
-use crate::pickers::PickerHost as _;
 use crate::tabs::{Tab, TabKind};
 use crate::{App, Route};
 
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    method(lua, t, "List", |lua, ()| {
+struct TabsHost {
+    plugin: Rc<str>,
+}
+
+impl binding::Service for TabsHost {
+    fn list(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::TabInfo>>> {
         cx::read(Dep::Tabs);
-        with_app("Tabs:List", |app| {
+        with_app("Tabs.List", |app| {
             let ver = tabs_version(app);
-            snapshot(lua, "tabs", ver, || {
+            TypedVal::snapshot(ctx, "tabs", ver, || {
                 let active_tab = app.current_tab();
                 let active_server = crate::servers::runtime::active(app);
-                let out = lua.create_table_with_capacity(app.tabs.len(), 0)?;
-                for tab in app.tabs.iter() {
-                    let uid = tab.uid();
-                    let (title, directory) = tab_meta(app, active_server, tab);
-                    let display_title = crate::tabs::tab_title(title);
-                    let kind = match tab.kind {
-                        TabKind::Session => "session",
-                        TabKind::Draft => "draft",
-                    };
-                    let active = active_tab.as_deref() == Some(uid.as_str());
-                    out.raw_push(record(lua, 7, |e| {
-                        e.str(c"id", &uid);
-                        e.str(c"kind", kind);
-                        e.str(c"title", &display_title);
-                        e.str(c"server", &server_id(&tab.server));
-                        e.str(c"directory", directory);
-                        e.opt_str(c"sessionId", (!tab.is_draft()).then_some(tab.id.as_str()));
-                        e.bool(c"active", active);
-                    })?)?;
-                }
-                Ok(Value::Table(out))
+                let entries: Vec<spec::TabInfo> = app
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        let id = tab.uid();
+                        let (title, directory) = tab_meta(app, active_server, tab);
+                        let kind = match tab.kind {
+                            TabKind::Session => spec::TabKind::Session,
+                            TabKind::Draft => spec::TabKind::Draft,
+                        };
+                        let active = active_tab.as_deref() == Some(id.as_str());
+                        spec::TabInfo {
+                            id,
+                            kind,
+                            title: crate::tabs::tab_title(title),
+                            server: server_id(&tab.server),
+                            directory: directory.to_owned(),
+                            session_id: (!tab.is_draft()).then(|| tab.id.clone()),
+                            active,
+                        }
+                    })
+                    .collect();
+                Ok(entries)
             })
+            .map(Encoded::Ready)
         })
-    })?;
+    }
+
+    fn focus(&self, _ctx: &mut HostCtx<'_>, tab_id: String) -> JsResult<()> {
+        cx::ask(&self.plugin, Request::FocusTab(tab_id));
+        Ok(())
+    }
+
+    fn close(&self, _ctx: &mut HostCtx<'_>, tab_id: String) -> JsResult<()> {
+        cx::ask(&self.plugin, Request::CloseTab(tab_id));
+        Ok(())
+    }
+
+    fn r#move(&self, _ctx: &mut HostCtx<'_>, tab_id: String, index: i64) -> JsResult<()> {
+        cx::ask(&self.plugin, Request::MoveTab { tab_id, index });
+        Ok(())
+    }
+}
+
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let p = vmx.half.id.clone();
-    method(lua, t, "Open", move |lua, spec_val: Value| {
-        let s: spec::TabOpenSpec = if spec_val.is_nil() {
-            Default::default()
-        } else {
-            Data::from_lua(spec_val, lua)?
-                .decode()
-                .map_err(|e| mlua::Error::runtime(format!("TabOpenSpec: {e}")))?
-        };
-        let result = with_app("Tabs:Open", |app| {
+    binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(TabsHost { plugin: p.clone() }))?;
+    // Handwritten opt-out (`rust: false`): accepts nullish spec via `arg_opt_decode` for default draft tabs.
+    method(ctx, obj, binding::KEY_OPEN.as_str(), move |ctx, args| {
+        let s: spec::TabOpenSpec = arg_opt_decode(ctx, args, 0, "TabOpenSpec")?;
+        let result = with_app("Tabs.Open", |app| {
             let active = crate::servers::runtime::active(app);
             let server_key = match s.server.as_deref() {
                 Some(key) if !key.is_empty() => {
@@ -69,7 +89,9 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                         return Ok(None);
                     }
                     let known = resolved == *active
-                        || crate::servers::runtime::listed().iter().any(|l| l.key == resolved && !l.signed_out);
+                        || crate::servers::runtime::listed()
+                            .iter()
+                            .any(|l| l.key == resolved && !l.signed_out);
                     if !known {
                         return Ok(None);
                     }
@@ -87,7 +109,8 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
                 let uid = crate::tabs::session_uid(&server_key, &root);
                 if !focus && app.tab_layout() == crate::layout_state::TabLayout::Inbox {
                     // Inbox layout does not create background session tabs.
-                    let existing = app.tabs.iter().any(|t| t.is(&server_key, &root) && !t.is_draft());
+                    let existing =
+                        app.tabs.iter().any(|t| t.is(&server_key, &root) && !t.is_draft());
                     if !existing {
                         return Ok(None);
                     }
@@ -119,27 +142,12 @@ pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
         match result {
             Some((uid, req)) => {
                 cx::ask(&p, req);
-                Ok(Some(uid))
+                Ok(ctx.new_str(&uid))
             }
-            None => Ok(None),
+            None => Ok(Val::NULL),
         }
-    })?;
-    let p = vmx.half.id.clone();
-    method(lua, t, "Focus", move |_, tab_id: String| {
-        cx::ask(&p, Request::FocusTab(tab_id));
-        Ok(())
-    })?;
-    let p = vmx.half.id.clone();
-    method(lua, t, "Close", move |_, tab_id: String| {
-        cx::ask(&p, Request::CloseTab(tab_id));
-        Ok(())
-    })?;
-    let p = vmx.half.id.clone();
-    method(lua, t, "Move", move |_, (tab_id, index): (String, i64)| {
-        cx::ask(&p, Request::MoveTab { tab_id, index });
-        Ok(())
-    })?;
-    lazy_signals(lua, vmx, t, "Tabs", &["Changed"])
+    });
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }
 
 fn tab_meta<'a>(app: &'a App, active_server: &ServerKey, tab: &'a Tab) -> (&'a str, &'a str) {
@@ -202,7 +210,7 @@ pub(crate) fn apply_open(
                                 sessions
                                     .iter()
                                     .find(|s| s.id == root)
-                                    .map(|s| (s.title.clone(), s.directory.clone()))
+                                    .map(|s| (s.title.to_string(), s.directory.clone()))
                             })
                         })
                         .flatten()
