@@ -48,7 +48,8 @@ fn setup(s: &mut App) {
     if v >= 2 {
         s.settings.theme = "tokyonight".into();
     } else {
-        s.settings.theme = crate::themes::DEFAULT.into();
+        // shuv1337 fork: this story compares OpenCode's own `oc-2`, which is `BASE` here, not `DEFAULT`.
+        s.settings.theme = crate::themes::BASE.into();
     }
 
     let id = sid(s);
