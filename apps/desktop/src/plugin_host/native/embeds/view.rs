@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use rune::el;
 use rune::{Align, El, col, icon, text};
-use rune_luau::NodeArgs;
+use rune_psychoscript::NodeArgs;
 use rune_theme_opencode::icons as ic;
 
 use super::{EMBEDS, EmbedPhase, UNAVAILABLE_MSG};
@@ -82,17 +82,26 @@ pub fn view(a: &mut NodeArgs) -> Result<El, String> {
                 } else {
                     let panel_sc = app.plugins.panel_scale.get();
                     let scale = if panel_sc > 1.001 { panel_sc } else { crate::windows::view_scale(app) };
-                    app.workspace_panes.browser.host.surface_el(
-                        format!("plugin-embed-{embed_id}"),
-                        tab_id,
-                        scale / *app.zoom,
-                        *app.zoom,
-                        |s: &mut App| &mut s.workspace_panes.browser.host,
-                        |s: &mut App, tid: u64| {
-                            s.kernel.slots.get_mut(&EMBEDS).focused_embed_tab = Some(tid);
-                            s.workspace_panes.browser.host.focus_embed_tab(tid);
-                        },
-                    )
+                    app.workspace_panes.browser.host
+                        .surface_el(
+                            format!("plugin-embed-{embed_id}"),
+                            tab_id,
+                            scale / *app.zoom,
+                            *app.zoom,
+                            |s: &mut App| &mut s.workspace_panes.browser.host,
+                            |s: &mut App, tid: u64| {
+                                s.kernel.slots.get_mut(&EMBEDS).focused_embed_tab = Some(tid);
+                                s.workspace_panes.browser.host.focus_embed_tab(tid);
+                            },
+                        )
+                        .chain_on_focus_change(move |s: &mut App, focused: bool, _| {
+                            let embeds = s.kernel.slots.get_mut(&EMBEDS);
+                            if focused {
+                                embeds.focused_embed_tab = Some(tab_id);
+                            } else if embeds.focused_embed_tab == Some(tab_id) {
+                                embeds.focused_embed_tab = None;
+                            }
+                        })
                 };
                 let mut frame = col()
                     .key(format!("plugin-embed-wrap-{embed_id}"))

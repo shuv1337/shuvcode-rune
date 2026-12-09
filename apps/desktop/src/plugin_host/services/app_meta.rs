@@ -302,6 +302,9 @@ pub fn host_window_closed_seq() -> u64 {
 /// Returns `HostWindowClosed` remaining counts strictly newer than `after_seq`, plus new seq.
 pub fn host_window_closed_since(after_seq: u64) -> (u64, Vec<usize>) {
     CLOSED_EVENTS.with_borrow(|(seq, list)| {
+        if *seq <= after_seq {
+            return (*seq, Vec::new());
+        }
         let items = list.iter().filter(|(s, _)| *s > after_seq).map(|(_, n)| *n).collect();
         (*seq, items)
     })
@@ -330,6 +333,9 @@ pub fn workspace_removed_seq() -> u64 {
 /// Returns `Workspace.Removed` events strictly newer than `after_seq`, plus new seq.
 pub fn workspace_removed_since(after_seq: u64) -> (u64, Vec<(String, String)>) {
     REMOVED_EVENTS.with_borrow(|(seq, list)| {
+        if *seq <= after_seq {
+            return (*seq, Vec::new());
+        }
         let items = list
             .iter()
             .filter(|(s, _, _)| *s > after_seq)
@@ -405,7 +411,8 @@ fn extract_plugin_options(doc: &Value, out: &mut BTreeMap<String, Value>) {
                     {
                         merge_into(out, id, &arr[1]);
                     } else if let Some(obj) = item.as_object()
-                        && let Some(id) = obj.get("id").or_else(|| obj.get("name")).and_then(Value::as_str)
+                        // v2 plugin entries identify the plugin by `"package"` (`packages/schema/src/config/plugin.ts:6-14`).
+                        && let Some(id) = obj.get("package").or_else(|| obj.get("id")).or_else(|| obj.get("name")).and_then(Value::as_str)
                         && let Some(opts) = obj.get("options")
                     {
                         merge_into(out, id, opts);

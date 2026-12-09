@@ -1,13 +1,15 @@
-//! The `Composer` Luau service exposed alongside `Browser` (`plugin_host::native::browser`).
+//! The `Composer` JS service exposed alongside `Browser` (`plugin_host::native::browser`).
 
-use mlua::{FromLua, Lua, Table, Value};
+use std::rc::Rc;
+
+use opencode_plugin_runtime::bindings::{Encoded, services::composer as binding};
+use opencode_plugin_runtime::js::{HostCtx, JsResult, Val};
 use opencode_plugin_spec as spec;
 use rune::Tx;
-use rune_luau::Data;
 use session_view::composer::ComposerHost as _;
 
 use super::super::super::cx::{self, Dep, Request};
-use super::super::super::services::{composer_state, lazy_signals, method, with_app};
+use super::super::super::services::{composer_state, lazy_signals, spec_half, with_app};
 use super::super::super::vm::Vmx;
 use crate::{App, Route};
 
@@ -27,10 +29,13 @@ fn focus_composer(s: &mut App, tx: &mut Tx) {
     tx.focus("prompt", tx.focus_visible());
 }
 
-/// The `Composer` service.
-pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    method(lua, t, "InsertPill", |_, (id, label): (String, String)| {
-        with_app("Composer:InsertPill", |app| {
+struct ComposerServiceHost {
+    vmx: Rc<Vmx>,
+}
+
+impl binding::Service for ComposerServiceHost {
+    fn insert_pill(&self, _ctx: &mut HostCtx<'_>, id: String, label: String) -> JsResult<()> {
+        with_app("Composer.InsertPill", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 if !composer_editable(s) {
                     return;
@@ -47,50 +52,58 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(())
         })
-    })?;
-    method(lua, t, "Active", |_, ()| {
+    }
+
+    fn active(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::Composer);
-        with_app("Composer:Active", |app| Ok(app.has_composer()))
-    })?;
-    method(lua, t, "Directory", |_, ()| {
+        with_app("Composer.Active", |app| Ok(app.has_composer()))
+    }
+
+    fn directory(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
         cx::read(Dep::Composer);
-        with_app("Composer:Directory", |app| Ok(app.composer_directory()))
-    })?;
-    method(lua, t, "Model", |lua, ()| {
+        with_app("Composer.Directory", |app| Ok(app.composer_directory().into()))
+    }
+
+    fn model(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::ComposerModel>>> {
         cx::read(Dep::Composer);
-        with_app("Composer:Model", |app| {
+        with_app("Composer.Model", |app| {
             use crate::pickers::PickerHost as _;
             let selection = app.selection();
             let found = app
                 .pickers()
+                .catalog
                 .models
                 .iter()
                 .find(|m| m.provider == selection.model.provider && m.id == selection.model.id);
-            match found {
-                Some(m) => {
-                    let out = lua.create_table_with_capacity(0, 4)?;
-                    out.raw_set("providerId", m.provider.as_str())?;
-                    out.raw_set("modelId", m.id.as_str())?;
-                    out.raw_set("name", m.name.as_str())?;
-                    if !selection.model.variant.is_empty() && selection.model.variant != "default" {
-                        out.raw_set("variant", selection.model.variant.as_str())?;
-                    }
-                    Ok(Value::Table(out))
+            let out = found.map(|m| {
+                let variant = (!selection.model.variant.is_empty()
+                    && selection.model.variant != "default")
+                    .then(|| selection.model.variant.clone());
+                spec::ComposerModel {
+                    provider_id: m.provider.clone(),
+                    model_id: m.id.clone(),
+                    name: m.name.clone(),
+                    variant,
                 }
-                None => Ok(Value::Nil),
-            }
+            });
+            Ok(out.into())
         })
-    })?;
-    method(lua, t, "Picker", |_, ()| {
+    }
+
+    fn picker(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<spec::ComposerPicker>> {
         cx::read(Dep::Composer);
-        with_app("Composer:Picker", |app| Ok(app.composer_ext.pickers.open().map(|k| k.key().to_owned())))
-    })?;
-    method(lua, t, "Text", |_, ()| {
+        with_app("Composer.Picker", |app| {
+            Ok(app.composer_ext.pickers.open().and_then(|k| spec::ComposerPicker::parse(k.key())))
+        })
+    }
+
+    fn text(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<String>> {
         cx::read(Dep::ComposerText);
-        with_app("Composer:Text", |app| Ok(app.composer.text.clone()))
-    })?;
-    method(lua, t, "SetText", |_, text: String| {
-        with_app("Composer:SetText", |app| {
+        with_app("Composer.Text", |app| Ok(app.composer.text.clone().into()))
+    }
+
+    fn set_text(&self, _ctx: &mut HostCtx<'_>, text: String) -> JsResult<()> {
+        with_app("Composer.SetText", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 if !composer_editable(s) {
                     return;
@@ -109,9 +122,10 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(())
         })
-    })?;
-    method(lua, t, "InsertText", |_, text: String| {
-        with_app("Composer:InsertText", |app| {
+    }
+
+    fn insert_text(&self, _ctx: &mut HostCtx<'_>, text: String) -> JsResult<()> {
+        with_app("Composer.InsertText", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 if !composer_editable(s) {
                     return;
@@ -124,9 +138,10 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(())
         })
-    })?;
-    method(lua, t, "Focus", |_, ()| {
-        with_app("Composer:Focus", |app| {
+    }
+
+    fn focus(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
+        with_app("Composer.Focus", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 if !composer_editable(s) {
                     return;
@@ -136,9 +151,16 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(())
         })
-    })?;
-    method(lua, t, "SetModel", |_, (provider_id, model_id, variant): (String, String, Option<String>)| {
-        with_app("Composer:SetModel", |app| {
+    }
+
+    fn set_model(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        provider_id: String,
+        model_id: String,
+        variant: Option<String>,
+    ) -> JsResult<()> {
+        with_app("Composer.SetModel", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 use crate::pickers::{Effort, PickerHost as _};
                 if !composer_editable(s) {
@@ -147,6 +169,7 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
                 let known = s
                     .composer_ext
                     .pickers
+                    .catalog
                     .models
                     .iter()
                     .any(|m| m.provider == provider_id && m.id == model_id);
@@ -176,16 +199,17 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(())
         })
-    })?;
-    method(lua, t, "Quotable", |_, ()| {
+    }
+
+    fn quotable(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::Composer);
-        with_app("Composer:Quotable", |app| Ok(crate::quote::QuoteHost::quote_session(app).is_some()))
-    })?;
-    method(lua, t, "AttachQuote", |lua, spec_val: Value| {
-        let q: spec::ComposerQuoteSpec = Data::from_lua(spec_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("ComposerQuoteSpec: {e}")))?;
-        with_app("Composer:AttachQuote", |app| {
+        with_app("Composer.Quotable", |app| {
+            Ok(crate::quote::QuoteHost::quote_session(app).is_some())
+        })
+    }
+
+    fn attach_quote(&self, _ctx: &mut HostCtx<'_>, q: spec::ComposerQuoteSpec) -> JsResult<()> {
+        with_app("Composer.AttachQuote", |app| {
             app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
                 if !composer_editable(s) || crate::quote::QuoteHost::quote_session(s).is_none() {
                     return;
@@ -219,47 +243,51 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(())
         })
-    })?;
-    let plugin = vmx.half.id.clone();
-    let v_ghost = vmx.clone();
-    method(lua, t, "SetGhostText", move |lua, (text, opts): (Option<String>, Option<Value>)| {
-        let kind = match opts {
-            Some(v) if !v.is_nil() => {
-                let decoded: composer_state::GhostTextOptions = Data::from_lua(v, lua)?
-                    .decode()
-                    .map_err(|e| mlua::Error::runtime(format!("GhostTextOptions: {e}")))?;
-                decoded.kind.unwrap_or(spec::GhostTextKind::Suggestion)
-            }
-            _ => spec::GhostTextKind::Suggestion,
-        };
+    }
+
+    fn set_ghost_text(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        text: Option<String>,
+        opts: Option<spec::GhostTextOptions>,
+    ) -> JsResult<()> {
+        let kind = opts.and_then(|o| o.kind).unwrap_or(spec::GhostTextKind::Suggestion);
         let text = text.filter(|s| !s.trim().is_empty());
-        cx::ask(&v_ghost.half.id, Request::ComposerGhostText { vm: v_ghost.vm.get(), text, kind });
+        cx::ask(
+            &self.vmx.half.id,
+            Request::ComposerGhostText { vm: self.vmx.vm.get(), text, kind },
+        );
         Ok(())
-    })?;
-    let p_clear = plugin.clone();
-    let v_clear = vmx.clone();
-    method(lua, t, "ClearGhostText", move |_, ()| {
-        cx::ask(&p_clear, Request::ComposerGhostText {
-            vm: v_clear.vm.get(),
-            text: None,
-            kind: spec::GhostTextKind::Suggestion,
-        });
+    }
+
+    fn clear_ghost_text(&self, _ctx: &mut HostCtx<'_>) -> JsResult<()> {
+        cx::ask(
+            &self.vmx.half.id,
+            Request::ComposerGhostText {
+                vm: self.vmx.vm.get(),
+                text: None,
+                kind: spec::GhostTextKind::Suggestion,
+            },
+        );
         Ok(())
-    })?;
-    method(lua, t, "Focused", |_, ()| {
+    }
+
+    fn focused(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::ComposerFocus);
-        with_app("Composer:Focused", |app| {
+        with_app("Composer.Focused", |app| {
             Ok(composer_editable(app) && rune::Tracked::untracked(&app.composer).focused)
         })
-    })?;
-    method(lua, t, "Composing", |_, ()| {
+    }
+
+    fn composing(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
         cx::read(Dep::ComposerFocus);
-        with_app("Composer:Composing", |app| {
+        with_app("Composer.Composing", |app| {
             Ok(composer_editable(app) && rune::Tracked::untracked(&app.composer).is_composing())
         })
-    })?;
-    method(lua, t, "SetVariant", |_, variant: Option<String>| {
-        with_app("Composer:SetVariant", |app| {
+    }
+
+    fn set_variant(&self, _ctx: &mut HostCtx<'_>, variant: Option<String>) -> JsResult<bool> {
+        with_app("Composer.SetVariant", |app| {
             use crate::pickers::{Effort, PickerHost as _};
             if !composer_editable(app) {
                 return Ok(false);
@@ -268,6 +296,7 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             let Some(model) = app
                 .composer_ext
                 .pickers
+                .catalog
                 .models
                 .iter()
                 .find(|m| m.provider == selection.model.provider && m.id == selection.model.id)
@@ -295,7 +324,7 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
                     return;
                 }
                 tx.instant();
-                let key = s.composer_ext.pickers.standard_key(&sel.model.key());
+                let key = sel.model.key();
                 sel.model.variant = normalized.clone();
                 sel.effort = Effort::Chosen;
                 s.composer_ext.pickers.prefs.set_variant(&key, &normalized);
@@ -306,19 +335,20 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
             }));
             Ok(true)
         })
-    })?;
-    method(lua, t, "Delivery", |_, ()| {
+    }
+
+    fn delivery(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<spec::ComposerDelivery>> {
         cx::read(Dep::Composer);
         cx::read(Dep::Routed);
-        with_app("Composer:Delivery", |app| {
+        with_app("Composer.Delivery", |app| {
             if !composer_editable(app) {
-                return Ok(None::<&'static str>);
+                return Ok(None);
             }
             if app.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
-                return Ok(Some(spec::ComposerDelivery::Send.as_str()));
+                return Ok(Some(spec::ComposerDelivery::Send));
             }
             match &*app.route {
-                Route::Draft(_) => Ok(Some(spec::ComposerDelivery::Send.as_str())),
+                Route::Draft(_) => Ok(Some(spec::ComposerDelivery::Send)),
                 Route::Session { id, .. } => {
                     cx::read(Dep::Session(id.clone()));
                     if app.busy(id) {
@@ -326,101 +356,120 @@ pub fn composer(lua: &Lua, vmx: &std::rc::Rc<Vmx>, t: &Table) -> mlua::Result<()
                             crate::settings::FollowUp::Steer => spec::ComposerDelivery::Steer,
                             crate::settings::FollowUp::Queue => spec::ComposerDelivery::Queue,
                         };
-                        Ok(Some(d.as_str()))
-                    } else if app.session(id).and_then(|i| i.revert.as_ref()).is_none()
+                        Ok(Some(d))
+                    } else if !app.session(id).is_some_and(opencode_kit::model::SessionInfo::has_revert)
                         && app.inbox_for(id).is_some_and(|i| i.steering().next().is_some())
                     {
-                        Ok(Some(spec::ComposerDelivery::Steer.as_str()))
+                        Ok(Some(spec::ComposerDelivery::Steer))
                     } else {
-                        Ok(Some(spec::ComposerDelivery::Send.as_str()))
+                        Ok(Some(spec::ComposerDelivery::Send))
                     }
                 }
                 _ => Ok(None),
             }
         })
-    })?;
-    let p_file = plugin.clone();
-    method(lua, t, "AttachFile", move |lua, spec_val: Value| {
-        let s: composer_state::ComposerFileAttachmentSpec = Data::from_lua(spec_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("ComposerFileAttachmentSpec: {e}")))?;
+    }
+
+    fn attach_file(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        s: spec::ComposerFileAttachmentSpec,
+    ) -> JsResult<Option<String>> {
         if s.path.trim().is_empty() {
-            return Ok(None::<String>);
+            return Ok(None);
         }
-        with_app("Composer:AttachFile", |app| {
+        let plugin = &self.vmx.half.id;
+        with_app("Composer.AttachFile", |app| {
             if !composer_editable(app) {
                 return Ok(None);
             }
             let id = composer_state::next_attachment_id();
-            composer_state::note_in_flight_add(app, &p_file, &id);
-            cx::ask(&p_file, Request::ComposerAttachFile { id: id.clone(), spec: s });
+            composer_state::note_in_flight_add(app, plugin, &id);
+            cx::ask(plugin, Request::ComposerAttachFile { id: id.clone(), spec: s });
             Ok(Some(id))
         })
-    })?;
-    let p_note = plugin.clone();
-    method(lua, t, "AttachNote", move |lua, spec_val: Value| {
-        let s: composer_state::ComposerNoteAttachmentSpec = Data::from_lua(spec_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("ComposerNoteAttachmentSpec: {e}")))?;
+    }
+
+    fn attach_note(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        s: spec::ComposerNoteAttachmentSpec,
+    ) -> JsResult<Option<String>> {
         if s.text.trim().is_empty() {
-            return Ok(None::<String>);
+            return Ok(None);
         }
-        with_app("Composer:AttachNote", |app| {
+        let plugin = &self.vmx.half.id;
+        with_app("Composer.AttachNote", |app| {
             if !composer_editable(app) {
                 return Ok(None);
             }
             let id = composer_state::next_attachment_id();
-            composer_state::note_in_flight_add(app, &p_note, &id);
-            cx::ask(&p_note, Request::ComposerAttachNote { id: id.clone(), spec: s });
+            composer_state::note_in_flight_add(app, plugin, &id);
+            cx::ask(plugin, Request::ComposerAttachNote { id: id.clone(), spec: s });
             Ok(Some(id))
         })
-    })?;
-    let p_upd = plugin.clone();
-    method(lua, t, "UpdateAttachment", move |lua, (id, patch_val): (String, Value)| {
-        let patch: composer_state::ComposerAttachmentPatch = Data::from_lua(patch_val, lua)?
-            .decode()
-            .map_err(|e| mlua::Error::runtime(format!("ComposerAttachmentPatch: {e}")))?;
+    }
+
+    fn update_attachment(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        id: String,
+        patch: spec::ComposerAttachmentPatch,
+    ) -> JsResult<bool> {
         if id.is_empty() || patch.comment.as_deref().is_some_and(|c| c.trim().is_empty()) {
             return Ok(false);
         }
-        with_app("Composer:UpdateAttachment", |app| {
-            if !composer_editable(app) || !composer_state::attachment_exists(app, &p_upd, &id) {
+        let plugin = &self.vmx.half.id;
+        with_app("Composer.UpdateAttachment", |app| {
+            if !composer_editable(app) || !composer_state::attachment_exists(app, plugin, &id) {
                 return Ok(false);
             }
-            cx::ask(&p_upd, Request::ComposerUpdateAttachment { id, patch });
+            cx::ask(plugin, Request::ComposerUpdateAttachment { id, patch });
             Ok(true)
         })
-    })?;
-    let p_det = plugin.clone();
-    method(lua, t, "DetachAttachment", move |_, id: String| {
+    }
+
+    fn detach_attachment(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<bool> {
         if id.is_empty() {
             return Ok(false);
         }
-        with_app("Composer:DetachAttachment", |app| {
-            if !composer_editable(app) || !composer_state::attachment_exists(app, &p_det, &id) {
+        let plugin = &self.vmx.half.id;
+        with_app("Composer.DetachAttachment", |app| {
+            if !composer_editable(app) || !composer_state::attachment_exists(app, plugin, &id) {
                 return Ok(false);
             }
-            composer_state::note_in_flight_remove(app, &p_det, &id);
-            cx::ask(&p_det, Request::ComposerDetachAttachment { id });
+            composer_state::note_in_flight_remove(app, plugin, &id);
+            cx::ask(plugin, Request::ComposerDetachAttachment { id });
             Ok(true)
         })
-    })?;
-    let p_send = plugin;
-    method(lua, t, "SendAttachment", move |_, id: String| {
+    }
+
+    fn send_attachment(&self, _ctx: &mut HostCtx<'_>, id: String) -> JsResult<bool> {
         if id.is_empty() {
             return Ok(false);
         }
-        with_app("Composer:SendAttachment", |app| {
+        let plugin = &self.vmx.half.id;
+        with_app("Composer.SendAttachment", |app| {
             if !composer_editable(app)
                 || !crate::quote::QuoteHost::can_send_comment(app)
-                || !composer_state::attachment_exists(app, &p_send, &id)
+                || !composer_state::attachment_exists(app, plugin, &id)
             {
                 return Ok(false);
             }
-            composer_state::note_in_flight_remove(app, &p_send, &id);
-            cx::ask(&p_send, Request::ComposerSendAttachment { id });
+            composer_state::note_in_flight_remove(app, plugin, &id);
+            cx::ask(plugin, Request::ComposerSendAttachment { id });
             Ok(true)
         })
-    })?;
-    lazy_signals(lua, vmx, t, "Composer", &["PickerChanged", "TextChanged", "FocusChanged"])
+    }
+}
+
+/// The `Composer` service.
+pub fn composer(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(ComposerServiceHost { vmx: vmx.clone() }),
+    )?;
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }

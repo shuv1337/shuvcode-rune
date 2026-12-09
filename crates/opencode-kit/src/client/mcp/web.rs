@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
-use rune::Waker;
+use rune_core::Waker;
 use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
@@ -176,7 +176,7 @@ async fn serve(url: &str, options: &ClientMcpOptions, calls: &Sender<McpCall>, w
 }
 
 async fn run(ws: &web_sys::WebSocket, events: &Rc<RefCell<Events>>, bell: u64, options: &ClientMcpOptions, calls: &Sender<McpCall>, waker: &Waker, shared: &Shared) -> (bool, bool) {
-    let dialed = rune::time::Instant::now();
+    let dialed = rune_core::time::Instant::now();
     loop {
         match events.borrow().state {
             SocketState::Open | SocketState::Closed => break,
@@ -272,7 +272,16 @@ async fn ticket(server: &Server, options: &ClientMcpOptions) -> Ticket {
     let Ok(request) = web_sys::Request::new_with_str_and_init(&url, &init) else { return Ticket::Failed };
     let Ok(response) = JsFuture::from(window.fetch_with_request(&request)).await else { return Ticket::Failed };
     let Ok(response) = response.dyn_into::<web_sys::Response>() else { return Ticket::Failed };
-    if matches!(response.status(), 404 | 405 | 501) {
+    let status = response.status();
+    if matches!(status, 404 | 405 | 501) {
+        if status == 404
+            && let Ok(text) = response.text()
+            && let Ok(text) = JsFuture::from(text).await
+            && let Some(body) = text.as_string().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            && body["_tag"].as_str() == Some("LocationNotFoundError")
+        {
+            return Ticket::Failed;
+        }
         return Ticket::Unsupported;
     }
     if !response.ok() {

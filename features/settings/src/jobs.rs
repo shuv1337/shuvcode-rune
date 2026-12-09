@@ -4,7 +4,7 @@
 use opencode_i18n::t;
 use opencode_kit::client::{PluginEndpoint, Server};
 use opencode_kit::integration::location_query;
-use opencode_kit::model::{ConsoleMcp, PluginInfo, Project, SkillInfo, console_mcps, parse_project, plugin_labels};
+use opencode_kit::model::{ConsoleMcp, EnvSecretScope, EnvSecretSummary, PluginInfo, Project, SkillInfo, console_mcps, parse_project, plugin_labels};
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::{WireError, WireKind};
 use opencode_search::query::percent_encode;
@@ -16,6 +16,8 @@ use crate::pages::extensions;
 use crate::pages::plugin_update;
 use crate::pages::project::Field as ProjectField;
 use crate::pages::project_extensions::{Lsp, SkillPairs, configured_lsps_entries};
+use crate::pages::roles::{Snapshot as AgentModelsSnapshot, extract_global_agent_models};
+use crate::pages::secrets;
 use crate::pages::servers::global_shell;
 use crate::pages::worktrees::{self, Inspection, Skip, Target};
 
@@ -95,9 +97,41 @@ pub enum SettingsRequest {
         value: String,
         previous: String,
     },
+    LoadGoUsage {
+        key: ServerKey,
+        active_dir: Option<String>,
+    },
+    LoadAgentModels {
+        key: ServerKey,
+    },
+    SetAgentModel {
+        key: ServerKey,
+        agent_id: String,
+        value: String,
+        previous: String,
+    },
+    LoadSecrets {
+        server: ServerKey,
+    },
+    SaveSecret {
+        server: ServerKey,
+        rotate: bool,
+        name: String,
+        value: String,
+        scope: EnvSecretScope,
+        project_id: Option<String>,
+    },
+    RemoveSecret {
+        server: ServerKey,
+        key: String,
+        name: String,
+        scope: EnvSecretScope,
+        project_id: Option<String>,
+    },
     InspectWorktree {
         attempt: u64,
         directory: String,
+        project_worktree: String,
         active: Option<String>,
         linked: bool,
     },
@@ -194,6 +228,36 @@ pub enum SettingsReply {
         key: ServerKey,
         previous: String,
         failed: Option<WireError>,
+    },
+    GoUsageLoaded {
+        key: ServerKey,
+        go: Option<opencode_ui::go_meter::GoUsage>,
+    },
+    AgentModelsLoaded {
+        key: ServerKey,
+        snapshot: Option<AgentModelsSnapshot>,
+    },
+    AgentModelSaved {
+        key: ServerKey,
+        agent_id: String,
+        previous: String,
+        failed: Option<WireError>,
+    },
+    SecretsLoaded {
+        server: ServerKey,
+        result: Result<Vec<EnvSecretSummary>, String>,
+    },
+    SecretSaved {
+        server: ServerKey,
+        rotate: bool,
+        name: String,
+        result: Result<(), String>,
+    },
+    SecretRemoved {
+        server: ServerKey,
+        key: String,
+        name: String,
+        result: Result<(), String>,
     },
     WorktreeInspected {
         attempt: u64,
@@ -380,8 +444,42 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
             SettingsReply::ServerShellSaved { key, previous, failed }
         }
-        SettingsRequest::InspectWorktree { attempt, directory, active, linked } => {
-            let inspection = worktrees::inspect_on_server(srv, &directory, active.as_deref(), linked);
+        SettingsRequest::LoadGoUsage { key, active_dir } => {
+            let path = format!("/api/experimental/usage/limits{}", location_query(active_dir.as_deref()));
+            let go = srv.get(&path).ok().as_ref().and_then(opencode_ui::go_meter::parse_go_usage);
+            SettingsReply::GoUsageLoaded { key, go }
+        }
+        SettingsRequest::LoadAgentModels { key } => {
+            let config = srv.get("/api/config").ok();
+            let snapshot = config
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .map(extract_global_agent_models);
+            SettingsReply::AgentModelsLoaded { key, snapshot }
+        }
+        SettingsRequest::SetAgentModel { key, agent_id, value, previous } => {
+            let model = if value.is_empty() { Value::Null } else { Value::String(value) };
+            let mut agents = serde_json::Map::new();
+            agents.insert(agent_id.clone(), json!({ "model": model }));
+            let body = json!({ "agents": Value::Object(agents) });
+            let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
+            SettingsReply::AgentModelSaved { key, agent_id, previous, failed }
+        }
+        SettingsRequest::LoadSecrets { server } => {
+            let result = srv.list_secrets(None, None).map_err(|e| format_wire_error(&e));
+            SettingsReply::SecretsLoaded { server, result }
+        }
+        SettingsRequest::SaveSecret { server, rotate, name, value, scope, project_id } => {
+            let result = srv.set_secret(&name, &value, scope, project_id.as_deref()).map(|_| ()).map_err(|e| format_wire_error(&e));
+            SettingsReply::SecretSaved { server, rotate, name, result }
+        }
+        SettingsRequest::RemoveSecret { server, key, name, scope, project_id } => {
+            let result = srv.remove_secret(&name, scope, project_id.as_deref()).map_err(|e| format_wire_error(&e));
+            SettingsReply::SecretRemoved { server, key, name, result }
+        }
+        SettingsRequest::InspectWorktree { attempt, directory, project_worktree, active, linked } => {
+            let inspection = worktrees::inspect_on_server(srv, &directory, &project_worktree, active.as_deref(), linked);
             SettingsReply::WorktreeInspected { attempt, inspection }
         }
         SettingsRequest::DeleteWorktree { attempt, target, force, active, linked } => {
@@ -390,20 +488,17 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let blocked = if force {
                 None
             } else {
-                match worktrees::inspect_on_server(srv, &target.directory, active.as_deref(), linked) {
-                    Some(i) if i.active || i.linked || i.dirty => Some(Skip::Blocked(i)),
+                match worktrees::inspect_on_server(srv, &target.directory, &target.project_worktree, active.as_deref(), linked) {
+                    Some(i) if i.active || i.linked || i.dirty || i.unchecked => Some(Skip::Blocked(i)),
                     Some(_) => None,
                     None => Some(Skip::Failed(None)),
                 }
             };
             let result = match blocked {
                 Some(reason) => Err(reason),
-                None => {
-                    let body = json!({ "projectID": target.project, "directory": target.directory, "force": force });
-                    srv.write("DELETE", "/api/worktree", Some(body))
-                        .map(|_| ())
-                        .map_err(|e| Skip::Failed(Some(e.to_string())))
-                }
+                None => srv
+                    .remove_worktree_force(&target.project, &target.directory, force)
+                    .map_err(|e| Skip::Failed(Some(format_wire_error(&e)))),
             };
             SettingsReply::WorktreeDeleted { attempt, target, result }
         }
@@ -553,8 +648,37 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
                 tx.instant();
                 host.settings_pages_mut().servers.shells.entry(key).or_default().current = previous;
                 host.toast_failed_wire(t!("common.requestFailed").into(), &e);
+            } else {
+                host.on_server_shell_changed(&key);
             }
         }
+        SettingsReply::GoUsageLoaded { key, go } => {
+            tx.instant();
+            match go {
+                Some(go) => {
+                    host.settings_pages_mut().go_usage.by_server.insert(key, go);
+                }
+                None => {
+                    host.settings_pages_mut().go_usage.by_server.remove(&key);
+                }
+            }
+        }
+        SettingsReply::AgentModelsLoaded { key, snapshot } => {
+            if let Some(snapshot) = snapshot {
+                tx.instant();
+                host.settings_pages_mut().roles.by_server.insert(key, snapshot);
+            }
+        }
+        SettingsReply::AgentModelSaved { key, agent_id, previous, failed } => {
+            if let Some(e) = failed {
+                tx.instant();
+                host.settings_pages_mut().roles.set_model(key, &agent_id, previous);
+                host.toast_failed_wire(t!("common.requestFailed").into(), &e);
+            }
+        }
+        SettingsReply::SecretsLoaded { server, result } => secrets::apply_loaded(host, server, result, tx),
+        SettingsReply::SecretSaved { server, rotate, name, result } => secrets::apply_saved(host, server, rotate, name, result, tx),
+        SettingsReply::SecretRemoved { server, key, name, result } => secrets::apply_removed(host, server, key, name, result, tx),
         SettingsReply::WorktreeInspected { attempt, inspection } => {
             tx.instant();
             worktrees::dispatch(

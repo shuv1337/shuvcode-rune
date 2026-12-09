@@ -31,8 +31,8 @@ use crate::App;
 const GLOBAL: &str = "opencode.global.dat";
 const KEY: &str = "rune.launch.list";
 const VERSION: u64 = 1;
-/// More root sessions than a first screen lists (the sidebar's Recent shows 30).
-const SESSIONS: usize = 60;
+/// Matches Home's visible root session cap (`HOME_SESSION_LIMIT = 64`, `packages/app/src/home/sessions/index.ts`).
+const SESSIONS: usize = crate::home_search::HOME_SESSION_LIMIT;
 /// A project's icon is kept when it is this small (a data URL of a favicon): a larger one comes
 /// back with the server's answer, over the letter avatar.
 const ICON_MAX: usize = 4096;
@@ -48,7 +48,7 @@ impl SavedList {
     /// The server's list is in: the saved one's sessions leave `sessions`, for the list to add
     /// back those it still has.
     pub(crate) fn retire(self, sessions: &mut Vec<SessionInfo>) {
-        sessions.retain(|s| !self.sessions.contains(&s.id));
+        sessions.retain(|s| !self.sessions.contains(s.id.as_str()));
     }
 }
 
@@ -67,7 +67,7 @@ pub(crate) fn restore(s: &mut App) -> bool {
     // A saved row says nothing about who holds the session's browser now.
     sessions.iter_mut().for_each(|x| x.browser = BrowserGrant::Unread);
     rune::marks::mark("state.list");
-    let ids = sessions.iter().map(|x| x.id.clone()).collect();
+    let ids = sessions.iter().map(|x| x.id.to_string()).collect();
     *s.projects = projects;
     s.sessions_listed(sessions);
     let used = match &*s.source {
@@ -106,31 +106,35 @@ pub(crate) fn save(s: &App) {
 fn session_json(x: &SessionInfo) -> Value {
     let mut time = json!({ "created": x.created, "updated": x.updated });
     for (key, at) in [("idle", x.idle), ("viewed", x.viewed), ("busy", x.busy), ("archived", x.archived)] {
-        if let Some(at) = at {
+        if let Some(at) = at.get() {
             time[key] = at.into();
         }
     }
+    let (model_id, model_provider, model_variant) = x
+        .model
+        .as_deref()
+        .map_or(("", "", ""), |m| (m.id.as_str(), m.provider.as_str(), m.variant.as_str()));
     let mut v = json!({
         "id": x.id,
         "projectID": x.project,
         "title": x.title,
         "location": { "directory": x.directory },
         "time": time,
-        "model": { "id": x.model.id, "providerID": x.model.provider, "variant": x.model.variant },
+        "model": { "id": model_id, "providerID": model_provider, "variant": model_variant },
         "cost": x.cost,
         "agent": x.agent,
     });
-    if let Some(parent) = &x.parent {
-        v["parentID"] = parent.as_str().into();
+    if let Some(parent) = x.parent.as_deref() {
+        v["parentID"] = parent.into();
     }
-    if let Some(outcome) = &x.outcome {
-        v["outcome"] = outcome.as_str().into();
+    if let Some(outcome) = x.outcome_str() {
+        v["outcome"] = outcome.into();
     }
-    if let Some(message) = &x.revert {
+    if let Some(message) = x.revert() {
         v["revert"] = json!({ "messageID": message });
     }
-    if !x.metadata.is_null() {
-        v["metadata"] = x.metadata.clone();
+    if !x.metadata.is_empty() {
+        v["metadata"] = x.metadata.to_value();
     }
     v
 }

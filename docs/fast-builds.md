@@ -4,10 +4,10 @@ Keep local and multi-machine compile times, RAM usage, and `target/` churn low w
 
 ## 1. Fastest loop (0 s Rust compile)
 
-Most UI features belong in `plugins/*` (Luau).
+Most UI features belong in `plugins/*` (Psychoscript JS).
 
 - **Debug builds (non-headless):** automatically load the repository's `plugins/` folders from disk and watch them for live reload on save.
-- **Release builds (or external plugin folders):** built-ins run from embedded bytecode unless loaded from disk via `--plugin-dir <path>` (or `<config>/plugins-override` / `<data>/plugins`). Pass `--plugin-hot` to watch disk-backed plugin folders and reload edits live in a running app:
+- **Release builds (or external plugin folders):** built-ins run from embedded JS source unless loaded from disk via `--plugin-dir <path>` (or `<config>/plugins-override` / `<data>/plugins`). Pass `--plugin-hot` to watch disk-backed plugin folders and reload edits live in a running app:
 
 ```sh
 # Debug build (or use scripts/dev-fast.{sh,ps1}, which pass --live --plugin-hot)
@@ -21,7 +21,7 @@ opencode-desktop --live --plugin-dir ./plugins --plugin-hot
 
 ## 2. Fast Rust dev loop
 
-Skip Vello, BetterOffice, ~6 MB of Office font packs (`office`), and the standalone storybook modules under `apps/desktop/src/stories/{composer,shell,timeline}/` (`stories`) via `--no-default-features --features knobs`, skip DWARF/PDB emission (`--profile dev-fast`), and keep Luau hot reload on (default builds keep `default = ["knobs", "office", "stories"]`):
+Skip Vello, BetterOffice, ~6 MB of Office font packs (`office`), and the standalone storybook modules under `apps/desktop/src/stories/{composer,shell,timeline}/` (`stories`) via `--no-default-features --features knobs`, skip DWARF/PDB emission (`--profile dev-fast`), and keep JS plugin hot reload on (default builds keep `default = ["knobs", "office", "stories"]`):
 
 ```sh
 # macOS / Linux
@@ -37,7 +37,7 @@ pwsh scripts/dev-fast.ps1 --server http://127.0.0.1:4096
 pwsh scripts/dev-fast.ps1 -Office                  # opt back into Word/Excel/PPT previews
 ```
 
-Dev dependencies compile at `opt-level = 1` with `debug = false`, keeping full `opt-level = 3` only on the frame-hot crates (`project-icon`, `rune`, `parley_engine`, `image`, `flate2`, `crc32fast`, `opencode-search`, `memchr`).
+Dev dependencies compile at `opt-level = 2` with `debug = false` (`opt-level = 1` is avoided until the toolchain moves past `rustc 1.99.1`, which miscompiles a safe `#[derive(PartialEq)]` comparison on AArch64 at `-O1`), keeping full `opt-level = 3` only on the frame-hot crates (`project-icon`, `rune`, `rune-paint`, `rune-text`, `rune-image`, `parley_engine`, `image`, `flate2`, `crc32fast`, `opencode-search`, `memchr`).
 
 ## 3. Profile matrix
 
@@ -45,7 +45,7 @@ All profiles defined in the root `Cargo.toml`:
 
 | Profile | Key settings | Peak RAM (`rustc`) | Clean build | Use case / scripts |
 | --- | --- | --- | --- | --- |
-| `dev` | `opt-level=0` workspace, `debug=2`, `opt-level=1` / `debug=false` deps (`opt-level=3` on hot crates) | ~2–4 GB | ~1–3 min | Debugger (`lldb`/WinDbg), full stack traces, `apps/desktop/scripts/dev.sh` |
+| `dev` | `opt-level=0` workspace, `debug=2`, `opt-level=2` / `debug=false` deps (`opt-level=3` on hot crates) | ~2–4 GB | ~1–3 min | Debugger (`lldb`/WinDbg), full stack traces, `apps/desktop/scripts/dev.sh` |
 | `dev-fast` | `inherits = "dev"`, `debug=0`, `codegen-units=64` | ~1.5–3 GB | ~1–2 min (fast relink) | Default local Rust iteration (`scripts/dev-fast.sh`, `scripts/dev-fast.ps1`) |
 | `release-quick` | `inherits = "release"`, `lto=false`, `codegen-units=16` (`opt-level=3`, `incremental=false`) | ~3–5 GB | ~2–5 min | Fast optimized iteration, quick perf checks, Linux release packaging (`.github/workflows/release.yml` + `apps/desktop/scripts/package-linux.sh`) |
 | `release-thin` | `inherits = "release"`, `lto="thin"`, `codegen-units=16` (`opt-level=3`, `incremental=false`) | ~4–6 GB | ~4–10 min | Near-release speed for perf checks and daily dogfooding |

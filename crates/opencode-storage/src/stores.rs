@@ -46,13 +46,12 @@ impl StateStore<'_> {
     }
 
     fn put(&self, name: &str, key: &str, value: Option<Arc<str>>) -> u64 {
-        let revision = {
-            let mut cache = self.storage.cache();
-            if matches!(cache.get(name, key), Lookup::Ready(ref v) if *v == value) {
-                return cache.state.get(name).map_or(0, crate::cache::Namespace::revision);
-            }
-            cache.set(name, key.to_owned(), value.clone())
-        };
+        let mut cache = self.storage.cache();
+        if matches!(cache.get(name, key), Lookup::Ready(ref v) if *v == value) {
+            return cache.state.get(name).map_or(0, crate::cache::Namespace::revision);
+        }
+        let revision = cache.set(name, key.to_owned(), value.clone());
+        // Enqueue while holding the cache lock so concurrent writers land in cache order.
         self.storage.send(Cmd::State { name: name.to_owned(), key: key.to_owned(), value });
         revision
     }
@@ -64,7 +63,8 @@ impl StateStore<'_> {
 
     /// Removes every row of `name` (a window closed for good).
     pub fn clear(&self, name: &str) -> u64 {
-        let revision = self.storage.cache().clear(name);
+        let mut cache = self.storage.cache();
+        let revision = cache.clear(name);
         self.storage.send(Cmd::ClearState { name: name.to_owned() });
         revision
     }
@@ -102,9 +102,12 @@ pub struct DocumentStore<'a> {
 impl DocumentStore<'_> {
     /// The document's JSON text, its chunks put back.
     pub fn get(&self, key: &str) -> Lookup {
-        let cache = self.storage.cache();
-        match cache.docs.get(key) {
-            Some(Doc::Present(v)) => Lookup::Ready(Some(v.clone())),
+        let mut cache = self.storage.cache();
+        match cache.docs.get(key).cloned() {
+            Some(Doc::Present(v)) => {
+                cache.note_doc_read(key);
+                Lookup::Ready(Some(v))
+            }
             Some(Doc::Stored) => Lookup::Pending,
             None if cache.docs_index == crate::cache::DocsIndex::Loading => Lookup::Pending,
             None => Lookup::Ready(None),
@@ -125,35 +128,35 @@ impl DocumentStore<'_> {
     }
 
     /// [`DocumentStore::set`] for a draft the journal recorded at revision `rev`
-    /// ([`crate::journal::record`]): the database keeps the revision with it.
-    pub fn set_rev(&self, key: &str, value: Option<String>, rev: u64) {
-        {
-            let cache = self.storage.cache();
-            let same = match (cache.docs.get(key), &value) {
-                (Some(Doc::Present(old)), Some(new)) => **old == **new,
-                (None, None) => true,
-                _ => false,
-            };
-            if same {
-                return;
-            }
+    /// ([`crate::journal::record`]): the database keeps the revision with it. Returns `true` when
+    /// the document changed and a write was queued.
+    pub fn set_rev(&self, key: &str, value: Option<String>, rev: u64) -> bool {
+        let mut cache = self.storage.cache();
+        let same = match (cache.docs.get(key), &value) {
+            (Some(Doc::Present(old)), Some(new)) => **old == **new,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return false;
         }
         let value: Option<Arc<str>> = value.map(Into::into);
-        {
-            let mut cache = self.storage.cache();
-            match &value {
-                Some(v) => cache.docs.insert(key.to_owned(), Doc::Present(v.clone())),
-                None => cache.docs.remove(key),
-            };
-        }
+        match &value {
+            Some(v) => cache.docs.insert(key.to_owned(), Doc::Present(v.clone())),
+            None => cache.docs.remove(key),
+        };
+        let seq = if self.storage.tracks_dirty_docs() { cache.mark_doc_dirty(key) } else { 0 };
         #[cfg(target_arch = "wasm32")]
         let _ = rev;
+        // Enqueue while holding the cache lock so concurrent writers' seq and Cmd order match.
         self.storage.send(Cmd::Doc {
             key: key.to_owned(),
             value,
             #[cfg(not(target_arch = "wasm32"))]
             rev,
+            seq,
         });
+        true
     }
 
     /// The keys stored under `prefix` (what's in memory and what waits on disk).
@@ -199,12 +202,14 @@ impl WindowStore<'_> {
         self.storage.cache().windows.get(id).copied()
     }
 
-    /// Records the frame (coalesced for 250 ms). Call it when a move or resize settles and on close.
-    pub fn set_frame(&self, id: &str, frame: WindowFrame) {
+    /// Records the frame (coalesced for 2 s). Call it when a move or resize settles and on close.
+    /// Returns `true` when the frame changed and a write was queued.
+    pub fn set_frame(&self, id: &str, frame: WindowFrame) -> bool {
         if self.storage.cache().windows.insert(id.to_owned(), frame) == Some(frame) {
-            return;
+            return false;
         }
         self.storage.send(Cmd::Window { id: id.to_owned(), frame: Some(frame) });
+        true
     }
 
     /// The window ids saved at the last quit (`opencode.settings` `windowIds`), in order.
@@ -254,14 +259,14 @@ pub struct PreviewStore<'a> {
 }
 
 impl PreviewStore<'_> {
-    /// Sets (`Some((updated_at, bytes))`) or removes a session's preview (500 ms; an unchanged
-    /// one writes nothing).
+    /// Sets (`Some((updated_at, bytes))`) or removes a session's preview (5 s; unchanged bytes
+    /// write nothing even when `updated_at` advances).
     pub fn set(&self, server: &str, session: &str, value: Option<(i64, Arc<[u8]>)>) {
         let key = (server.to_owned(), session.to_owned());
         let sum = value.as_ref().map(|(at, data)| (*at, twox_hash::XxHash3_64::oneshot(data)));
         {
             let mut cache = self.storage.cache();
-            if cache.preview_sums.get(&key).copied() == sum {
+            if cache.preview_sums.get(&key).map(|(_, hash)| *hash) == sum.map(|(_, hash)| hash) {
                 return;
             }
             match sum {
@@ -287,7 +292,17 @@ pub struct CacheStore<'a> {
 
 impl CacheStore<'_> {
     pub fn put(&self, key: &str, version: i64, data: Arc<[u8]>) {
-        let sum = (version, twox_hash::XxHash3_64::oneshot(&data));
+        self.put_inner(key, version, data);
+    }
+
+    /// Like [`Self::put`], accepting an owned `Vec<u8>` so an unchanged row skips the `Arc<[u8]>`
+    /// copy altogether.
+    pub fn put_vec(&self, key: &str, version: i64, data: Vec<u8>) {
+        self.put_inner(key, version, data);
+    }
+
+    fn put_inner(&self, key: &str, version: i64, data: impl AsRef<[u8]> + Into<Arc<[u8]>>) {
+        let sum = (version, twox_hash::XxHash3_64::oneshot(data.as_ref()));
         {
             let mut cache = self.storage.cache();
             if cache.cache_sums.get(key) == Some(&sum) {
@@ -295,7 +310,7 @@ impl CacheStore<'_> {
             }
             cache.cache_sums.insert(key.to_owned(), sum);
         }
-        self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data)) });
+        self.storage.send(Cmd::Cache { key: key.to_owned(), value: Some((version, data.into())) });
     }
 
     pub fn discard(&self, key: &str) {
@@ -305,6 +320,11 @@ impl CacheStore<'_> {
 
     /// Reads `key` at `version` on the storage thread.
     pub fn get(&self, key: &str, version: i64, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send>) {
-        self.storage.send(Cmd::GetCache { key: key.to_owned(), version, done });
+        self.get_range(key, version..=version, done);
+    }
+
+    /// Reads `key` when its stored version lies within `versions` on the storage thread.
+    pub fn get_range(&self, key: &str, versions: std::ops::RangeInclusive<i64>, done: Box<dyn FnOnce(Option<Vec<u8>>) + Send>) {
+        self.storage.send(Cmd::GetCache { key: key.to_owned(), min_version: *versions.start(), max_version: *versions.end(), done });
     }
 }

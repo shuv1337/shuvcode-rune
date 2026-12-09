@@ -20,7 +20,7 @@ pub(crate) const DOC_CAP: usize = 64 * 1024;
 pub(crate) const PREVIEW_CAP: usize = 256 * 1024;
 /// Window keys the first frame doesn't draw from (closed tabs, migration leftovers): they load
 /// with the rest.
-pub(crate) const LAZY_KEYS: [&str; 3] = ["tabs.closed", "legacy", "side.rest"];
+pub(crate) const LAZY_KEYS: [&str; 4] = ["tabs.closed", "rune.closedDrafts", "legacy", "side.rest"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -339,7 +339,7 @@ pub(crate) fn from_cache(cache: &crate::cache::Cache) -> BootPacket {
         crate::cache::Namespace::Unloaded { .. } => None,
     });
     let rows: Vec<(&str, &str, &str)> = rows.flatten().filter(|(n, k, _)| crate::plugins::wanted(n, k, &shown)).collect();
-    crate::plugins::boot_slice(&mut w, cache.complete, &shown, rows.into_iter());
+    crate::plugins::boot_slice(&mut w, cache.complete, &shown, rows.into_iter().map(|(n, k, v)| (n, k, Some(v))));
     for (id, f) in &cache.windows {
         w.push(Kind::Window, id, "", &encode_frame(f));
     }

@@ -9,19 +9,31 @@
 #![forbid(unsafe_code)]
 
 pub mod dialog;
+pub mod drum;
+pub mod find_bar;
 pub mod focus;
+pub mod go_meter;
+pub mod inline;
+pub mod keycap;
 pub mod keymap;
+pub mod model_paint;
 pub mod odometer;
 pub mod palette;
 pub mod panel_chrome;
 pub mod popover;
 pub mod popup;
+pub mod portal;
 pub mod prompt_history;
+pub mod readability;
 pub mod provider_mark;
+pub mod roll;
 pub mod scroller;
+pub mod secret_bar;
 pub mod sheet;
 pub mod style;
 pub mod tab;
+pub mod terminal_font;
+pub mod theme_swatch;
 pub mod themes;
 pub mod toast;
 pub mod tooltip;

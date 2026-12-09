@@ -63,13 +63,18 @@ fn make_server_entry(
 static ABOUT_OTHERS: AtomicU32 = AtomicU32::new(0);
 static ABOUT_ASKED: std::sync::Once = std::sync::Once::new();
 
+/// Current asynchronously fetched About contributor count (0 before the fetch finishes).
+pub(crate) fn about_others() -> u32 {
+    ABOUT_OTHERS.load(Ordering::Relaxed)
+}
+
 /// The contributors past the 16 credited, as GitHub's contributor list's last page says.
 fn about_other_contributors(s: &App) -> u32 {
     if !crate::headless() {
         ABOUT_ASKED.call_once(|| {
             let waker = (*s.waker).clone();
             rune::task::spawn("about-contributors", move || {
-                let agent: ureq::Agent = net_trust::agent_config().build().into();
+                let agent = net_trust::build_agent(net_trust::agent_config().build());
                 let link = agent
                     .get("https://api.github.com/repos/anomalyco/opencode/contributors?anon=1&per_page=1")
                     .header("Accept", "application/vnd.github+json")
@@ -153,6 +158,10 @@ impl SettingsHost for App {
         App::can_write(self)
     }
 
+    fn env_secrets_flag(&self, server: &ServerKey) -> Option<bool> {
+        crate::session::meta::flags::server_flag_state(self, server, "env_secrets")
+    }
+
     fn set_zoom_level(&mut self, level: f32) {
         App::set_zoom_level(self, level);
     }
@@ -192,12 +201,21 @@ impl SettingsHost for App {
         App::set_auto_accept(self, on);
     }
 
+    fn project_auto_accept(&self, project_id: &str) -> Option<bool> {
+        let scope = crate::servers::runtime::active(self).scope().to_string();
+        self.settings.project_auto_accept_for(&scope, project_id)
+    }
+
     fn set_project_auto_accept(&mut self, project_id: &str, value: Option<bool>) {
         App::set_project_auto_accept(self, project_id, value);
     }
 
     fn set_pinch_zoom(&mut self, on: bool, tx: &mut Tx) {
         App::set_pinch_zoom(self, on, tx);
+    }
+
+    fn set_keep_service_running(&mut self, enabled: bool) {
+        App::set_keep_service_running(self, enabled);
     }
 
     fn set_scheme(&mut self, scheme: Scheme, tx: &mut Tx) {
@@ -214,6 +232,10 @@ impl SettingsHost for App {
 
     fn set_code_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
         self.set_code_font_named(index, custom_name, tx);
+    }
+
+    fn apply_terminal_font(&mut self, index: usize, custom_name: &str) {
+        App::apply_terminal_font(self, index, custom_name);
     }
 
     fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
@@ -283,7 +305,7 @@ impl SettingsHost for App {
     }
 
     fn models(&self) -> &[Model] {
-        &self.composer_ext.pickers.models
+        &self.composer_ext.pickers.catalog.models
     }
 
     fn model_visible(&self, model: &Model) -> bool {
@@ -316,7 +338,7 @@ impl SettingsHost for App {
             .into_iter()
             .map(|(id, in_about_group)| {
                 let title = crate::plugin_host::settings_page_title(self, &id).unwrap_or_else(|| id.clone());
-                let icon = crate::plugin_host::settings_page_icon(self, &id).unwrap_or(&rune_theme_opencode::icons::EXTENSIONS);
+                let icon = crate::plugin_host::settings_page_icon(self, &id).unwrap_or_else(|| (&rune_theme_opencode::icons::EXTENSIONS).into());
                 let in_server_group = !in_about_group && id == pairing;
                 PluginPageMeta { id, title, icon, in_about_group, in_server_group }
             })
@@ -363,12 +385,8 @@ impl SettingsHost for App {
     }
 
     fn commands_catalog(&self) -> Vec<CommandItem> {
-        // Desktop registers the speed command only for a model that has speeds
-        // (`composer/commands.tsx`): no row for it while the server offers none.
-        let speeds = self.composer_ext.pickers.models.iter().any(|m| m.speed.is_some());
         self.catalog()
             .into_iter()
-            .filter(|c| speeds || c.id != session_view::pickers::speed::CYCLE_COMMAND)
             .map(|c| CommandItem {
                 id: c.id,
                 title: c.title.to_owned(),
@@ -410,6 +428,11 @@ impl SettingsHost for App {
 
     fn touch_project(&mut self, id: &str) {
         App::touch_project(self, id);
+    }
+
+    fn hide_project(&mut self, id: &str, tx: &mut Tx) {
+        let server = crate::servers::runtime::active(self).clone();
+        App::close_project(self, &server, id, tx);
     }
 
     fn project_has_unread(&self, project: &Project) -> bool {
@@ -551,19 +574,15 @@ impl SettingsHost for App {
     }
 
     fn server_is_hidden(&self, key: &ServerKey) -> bool {
-        crate::projects::home::hidden().contains(key) && !crate::servers::registry::visible(self).iter().any(|e| e.key() == *key)
+        crate::servers::registry::is_hidden(self, key)
     }
 
     fn server_can_hide(&self, key: &ServerKey) -> bool {
-        let visible = crate::servers::registry::visible(self);
-        visible.len() > 1 && crate::servers::registry::list(self).iter().any(|e| e.key() == *key && e.conn.builtin())
+        crate::servers::registry::can_hide(self, key)
     }
 
-    fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool) {
-        if hidden && crate::servers::registry::visible(self).iter().all(|e| e.key() == *key) {
-            return;
-        }
-        crate::projects::home::set_hidden(key, hidden);
+    fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool, tx: &mut Tx) {
+        self.set_server_hidden_tx(key, hidden, tx);
     }
 
     fn server_add_menu_items(&self) -> Vec<(String, String)> {
@@ -594,6 +613,18 @@ impl SettingsHost for App {
         crate::page_sign_in::sign_out();
     }
 
+    fn on_server_shell_changed(&mut self, key: &ServerKey) {
+        let base = if *key == *crate::servers::runtime::active(self) {
+            match &*self.source {
+                crate::Source::Live { server, .. } => Some(server.base.as_str()),
+                crate::Source::Fixture => None,
+            }
+        } else {
+            None
+        };
+        crate::terminal::invalidate_terminal_shell(self, base);
+    }
+
     fn before_settings_open(&mut self) {
         self.close_picker(false);
         self.close_switcher(false);
@@ -616,6 +647,25 @@ impl SettingsHost for App {
         if matches!(*self.route, crate::Route::Session { .. }) {
             tx.focus("settings", tx.focus_visible());
         }
+    }
+
+    fn open_navigation_layout_editor(&mut self, tx: &mut Tx) {
+        crate::shell::navigation::layout_editor::open(self, tx);
+    }
+
+    fn migrate_new_navigation(&mut self) {
+        crate::shell::navigation::migrate::run(self);
+    }
+
+    fn on_settings_changed(&mut self) {
+        crate::background_notice::sync_keep_running(self.settings.keep_service_running);
+        if !self.window.id.is_empty() {
+            crate::windows::sync_settings(&self.window.id, &self.settings);
+        }
+    }
+
+    fn is_settings_window(&self) -> bool {
+        self.window.is_settings()
     }
 
     fn open_external(&mut self, url: &str, tx: &mut Tx) {

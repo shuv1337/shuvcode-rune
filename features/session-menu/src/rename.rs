@@ -172,7 +172,10 @@ fn failed(save: &Save, ok: bool, current: Option<&str>) -> Effects<Effect> {
 
 /// Starts editing `t`'s title in place, all of it selected; one open elsewhere ends first.
 pub fn begin_rename(host: &mut dyn SessionMenuHost, t: &Target) {
-    let Some(title) = on_server(host, &t.server, |h| h.session(&t.id).map(|i| i.title.clone())).flatten() else {
+    if host.menus().generating(&t.server, &t.id) {
+        return;
+    }
+    let Some(title) = on_server(host, &t.server, |h| h.session(&t.id).map(|i| i.title.to_string())).flatten() else {
         return;
     };
     finish_rename(host, true);
@@ -219,7 +222,7 @@ pub(crate) fn dispatch(host: &mut dyn SessionMenuHost, event: Event<'_>, why: Wh
                         if let Some(sessions) = h.sessions_mut()
                             && let Some(info) = sessions.iter_mut().find(|s| s.id == session)
                         {
-                            info.title = title.clone();
+                            info.title = Box::from(title.as_str());
                         }
                         h.on_session_renamed(&server, &session, &title);
                         h.save_tabs();
@@ -275,7 +278,7 @@ pub(crate) fn dispatch(host: &mut dyn SessionMenuHost, event: Event<'_>, why: Wh
 /// event confirms it.
 pub fn rename_session(host: &mut dyn SessionMenuHost, id: &str, title: &str) -> bool {
     let title = title.trim();
-    let Some(current) = host.session(id).map(|s| s.title.as_str()) else {
+    let Some(current) = host.session(id).map(|s| &*s.title) else {
         return false;
     };
     if title.is_empty() || title == current {
@@ -284,7 +287,7 @@ pub fn rename_session(host: &mut dyn SessionMenuHost, id: &str, title: &str) -> 
     if let Some(sessions) = host.sessions_mut()
         && let Some(info) = sessions.iter_mut().find(|s| s.id == id)
     {
-        info.title = title.to_owned();
+        info.title = Box::from(title);
     }
     let server = host.active_server();
     host.on_session_renamed(&server, id, title);
@@ -297,6 +300,7 @@ pub fn rename_session(host: &mut dyn SessionMenuHost, id: &str, title: &str) -> 
 /// is a click away (Home's row cancels, the tab and the header save, as Desktop's blur
 /// handlers do).
 pub fn poll_rename(host: &mut dyn SessionMenuHost, now: f64, tx: &mut Tx) -> bool {
+    let gen_changed = crate::generate_title::poll(host, now, tx);
     let before = host.menus().renaming();
     let focused = host.menus().edit.focused;
     let arming = matches!(host.menus().rename, Edit::Arming { .. });
@@ -319,5 +323,5 @@ pub fn poll_rename(host: &mut dyn SessionMenuHost, now: f64, tx: &mut Tx) -> boo
         }
     }
     let dialog = crate::rename_dialog::poll(host, now, tx);
-    before != host.menus().renaming() || dialog
+    gen_changed || before != host.menus().renaming() || dialog
 }

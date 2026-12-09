@@ -49,8 +49,8 @@ impl Placing {
 }
 
 pub enum Event {
-    /// This frame's place.
-    Placed { place: Place, at: [f32; 2] },
+    /// This frame's place; `glide` is false under reduced motion so side flips land at once.
+    Placed { place: Place, at: [f32; 2], glide: bool },
     /// The glide's spring came to rest.
     Rested,
 }
@@ -65,15 +65,15 @@ pub enum Effect {
 
 pub fn step(state: &mut Placing, event: Event) -> Effects<Effect> {
     match (*state, event) {
-        (Placing::Riding { place: was, .. }, Event::Placed { place, at }) if crosses(was, place) => {
+        (Placing::Riding { place: was, .. }, Event::Placed { place, at, glide: true }) if crosses(was, place) => {
             *state = Placing::Gliding { place, at };
             Effects::one(Effect::Glide(at))
         }
-        (Placing::Gliding { .. }, Event::Placed { place, at }) => {
+        (Placing::Gliding { .. }, Event::Placed { place, at, glide: true }) => {
             *state = Placing::Gliding { place, at };
             Effects::one(Effect::Glide(at))
         }
-        (_, Event::Placed { place, at }) => {
+        (_, Event::Placed { place, at, .. }) => {
             *state = Placing::Riding { place, at };
             Effects::one(Effect::Land(at))
         }
@@ -93,7 +93,7 @@ fn crosses(was: Place, now: Place) -> bool {
 pub const GLIDE: Knob = Knob::new("Comment glide", 0.1, 0.8, 0.32).step(0.01).label("Changes side in").about("Seconds the comment takes to change side");
 pub const BOUNCE: Knob = Knob::new("Comment bounce", 0.0, 0.5, 0.0).step(0.01).label("Bounce").about("How far it overshoots its new side");
 
-/// Knob group registered by the host shell into its ⌘⇧K tuning panel.
+/// Knob group registered by the host shell into its ⌥⇧⌘K tuning panel.
 pub const GROUP: Group = Group::new("Quote comment", "quote-comment", &[GLIDE, BOUNCE]).under("Timeline");
 
 pub fn spring(knobs: &rune_knobs::Knobs) -> Spring {

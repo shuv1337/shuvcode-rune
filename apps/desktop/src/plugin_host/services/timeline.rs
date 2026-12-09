@@ -7,42 +7,25 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
-use mlua::{FromLua, Lua, Table, Value};
 use opencode_kernel::Slot;
 use opencode_kit::model::{Message, Part, Transcript};
+use opencode_plugin_runtime::bindings::{Encoded, services::timeline as binding};
 use opencode_plugin_spec as spec;
+pub use opencode_plugin_spec::TurnSummary;
 use rune::Tx;
-use rune_luau::Data;
 use session_view::timeline::RowContent;
 
-use super::{lazy_signals, method, with_app};
+use super::{HostCtx, JsResult, Val, lazy_signals, spec_half, with_app};
 use crate::App;
 use crate::plugin_host::cx::{self, Dep, Request};
 use crate::plugin_host::vm::Vmx;
 
-/// Duration of the subtle row pulse highlight after `Timeline:ScrollToMessage({ highlight = true })`.
+/// Duration of the subtle row pulse highlight after `Timeline.ScrollToMessage({ highlight: true })`.
 const PULSE_SECS: f64 = 1.5;
 /// Maximum older history pages fetched automatically while searching for an unloaded message.
 const MAX_HISTORY_PAGES: usize = 20;
 /// Maximum wall-clock seconds to wait for a session open or history page before abandoning seek.
 const SEEK_TIMEOUT_SECS: f64 = 8.0;
-
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TimelineScrollOptions {
-    highlight: Option<bool>,
-}
-
-/// Ordered turn summary returned by `Timeline:Turns`.
-pub struct TurnSummary {
-    pub id: String,
-    pub message_id: String,
-    pub role: spec::TurnRole,
-    pub text: String,
-    pub timestamp: f64,
-    pub steps: i64,
-    pub completed: bool,
-}
 
 /// Explicit state machine for programmatic timeline scroll-to-message navigation.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -149,7 +132,8 @@ pub fn step(state: &mut TimelineNavState, event: TimelineNavEvent) -> Option<Tim
                 *state = TimelineNavState::Idle;
                 None
             }
-            TimelineNavState::Opening { deadline, .. } | TimelineNavState::Paging { deadline, .. }
+            TimelineNavState::Opening { deadline, .. }
+            | TimelineNavState::Paging { deadline, .. }
                 if now + 1e-3 >= *deadline =>
             {
                 *state = TimelineNavState::Idle;
@@ -169,75 +153,87 @@ pub struct TimelineNavSlot {
     pub state: TimelineNavState,
     /// Last anchor hash seen by render-only `Dep::TimelineActive` readers.
     pub last_render_anchor: Cell<u64>,
+    /// Cached `has_render_reader` keyed on `(READER_CACHE_GEN, contrib::epoch())`.
+    pub cached_reader: Cell<Option<(u64, u64, bool)>>,
 }
 
 /// Kernel-registered slot owning plugin timeline scroll paging and pulse highlight state.
 pub(crate) static TIMELINE_NAV: Slot<TimelineNavSlot> = Slot::new();
 
-/// Builds the `Timeline` Luau service table.
-pub fn build(lua: &Lua, vmx: &Rc<Vmx>, t: &Table) -> mlua::Result<()> {
-    let plugin = vmx.half.id.clone();
-    method(lua, t, "Turns", |lua, session_id: Option<String>| {
+struct TimelineHost {
+    plugin: Rc<str>,
+}
+
+impl binding::Service for TimelineHost {
+    fn turns(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        session_id: Option<String>,
+    ) -> JsResult<Encoded<Vec<TurnSummary>>> {
         if session_id.is_none() {
             cx::read(Dep::Routed);
         }
-        let turns = with_app("Timeline:Turns", |app| {
-            let sid = session_id.as_deref().or_else(|| app.active_session_id()).unwrap_or_default();
+        let turns = with_app("Timeline.Turns", |app| {
+            let sid =
+                session_id.as_deref().or_else(|| app.active_session_id()).unwrap_or_default();
             if sid.is_empty() {
                 return Ok(Vec::new());
             }
             cx::read(Dep::TimelineTurns(sid.to_owned()));
             Ok(collect_turns(app, sid))
         })?;
-        let out = lua.create_table_with_capacity(turns.len(), 0)?;
-        for (idx, turn) in turns.into_iter().enumerate() {
-            let row = lua.create_table_with_capacity(0, 7)?;
-            row.raw_set("id", turn.id)?;
-            row.raw_set("messageId", turn.message_id)?;
-            row.raw_set("role", turn.role.as_str())?;
-            row.raw_set("text", turn.text)?;
-            row.raw_set("timestamp", turn.timestamp)?;
-            row.raw_set("steps", turn.steps)?;
-            row.raw_set("completed", turn.completed)?;
-            out.raw_set(idx + 1, row)?;
-        }
-        Ok(out)
-    })?;
-    method(lua, t, "ActiveMessage", |_, ()| {
+        Ok(turns.into())
+    }
+
+    fn active_message(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<String>> {
         cx::read(Dep::Routed);
         cx::read(Dep::TimelineActive);
-        with_app("Timeline:ActiveMessage", |app| Ok(active_message(app)))
-    })?;
-    method(lua, t, "ScrollToMessage", move |lua, (session_id, message_id, opts): (String, String, Option<Value>)| {
-        let highlight = match opts {
-            Some(v) if !v.is_nil() => {
-                let decoded: TimelineScrollOptions = Data::from_lua(v, lua)?
-                    .decode()
-                    .map_err(|e| mlua::Error::runtime(format!("TimelineScrollOptions: {e}")))?;
-                decoded.highlight.unwrap_or(false)
-            }
-            _ => false,
-        };
+        with_app("Timeline.ActiveMessage", |app| Ok(active_message(app)))
+    }
+
+    fn scroll_to_message(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        session_id: String,
+        message_id: String,
+        opts: Option<spec::TimelineScrollOptions>,
+    ) -> JsResult<bool> {
+        let highlight = opts.and_then(|o| o.highlight).unwrap_or(false);
         if message_id.is_empty() {
             return Ok(false);
         }
-        with_app("Timeline:ScrollToMessage", |app| {
+        with_app("Timeline.ScrollToMessage", |app| {
             let target_sid = if session_id.is_empty() {
                 let Some(active) = app.active_session_id() else {
                     return Ok(false);
                 };
                 active.to_owned()
             } else {
-                if app.active_session_id() != Some(session_id.as_str()) && app.session(&session_id).is_none() {
+                if app.active_session_id() != Some(session_id.as_str())
+                    && app.session(&session_id).is_none()
+                {
                     return Ok(false);
                 }
                 session_id
             };
-            cx::ask(&plugin, Request::ScrollToMessage { session_id: target_sid, message_id, highlight });
+            cx::ask(
+                &self.plugin,
+                Request::ScrollToMessage { session_id: target_sid, message_id, highlight },
+            );
             Ok(true)
         })
-    })?;
-    lazy_signals(lua, vmx, t, "Timeline", &["Changed", "ActiveMessageChanged"])
+    }
+}
+
+/// Builds the `Timeline` JS service object.
+pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    binding::register(
+        ctx,
+        obj,
+        spec_half(vmx.half.kind),
+        Rc::new(TimelineHost { plugin: vmx.half.id.clone() }),
+    )?;
+    lazy_signals(ctx, vmx, obj, binding::SERVICE, binding::SIGNALS)
 }
 
 /// Ordered user and assistant turn summaries for session `sid`.
@@ -245,7 +241,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
     let Some(t) = app.transcripts.get(sid) else {
         return Vec::new();
     };
-    let revert = app.session(sid).and_then(|i| i.revert.as_deref());
+    let revert = app.session(sid).and_then(opencode_kit::model::SessionInfo::revert);
     let busy = app.busy(sid);
     let mut out = Vec::new();
     struct PendingAssistant {
@@ -270,12 +266,9 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
         }
     };
 
-    for msg in &t.messages {
+    for msg in &t.messages[..t.visible_len(revert)] {
         match msg {
             Message::User { id, text } => {
-                if revert.is_some_and(|r| id.as_str() >= r) {
-                    break;
-                }
                 flush(&mut cur, &mut out, false);
                 let ts = opencode_kit::model::user_created(id).unwrap_or(0) as f64;
                 out.push(TurnSummary {
@@ -289,9 +282,6 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                 });
             }
             Message::Assistant(a) => {
-                if revert.is_some_and(|r| a.id.as_str() >= r) {
-                    break;
-                }
                 let entry = cur.get_or_insert_with(|| {
                     let ts = if a.created > 0 { a.created } else { a.completed.unwrap_or(0) };
                     PendingAssistant {
@@ -303,7 +293,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                     }
                 });
                 entry.steps += 1;
-                entry.all_settled &= a.completed.is_some() || a.error.is_some();
+                entry.all_settled &= a.completed.is_some() || a.has_error();
                 if entry.timestamp == 0.0 {
                     let ts = if a.created > 0 { a.created } else { a.completed.unwrap_or(0) };
                     if ts > 0 {
@@ -319,10 +309,7 @@ pub fn collect_turns(app: &App, sid: &str) -> Vec<TurnSummary> {
                     }
                 }
             }
-            Message::Note { id, .. } => {
-                if revert.is_some_and(|r| id.as_str() >= r) {
-                    break;
-                }
+            Message::Note { .. } => {
                 flush(&mut cur, &mut out, false);
             }
             Message::Notice(_) | Message::Compaction(_) => {}
@@ -337,8 +324,8 @@ pub fn turns_version_for(app: &App, sid: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     sid.hash(&mut h);
     if !sid.is_empty() {
-        app.family_transcript_version(sid).hash(&mut h);
-        app.session(sid).and_then(|i| i.revert.as_deref()).hash(&mut h);
+        (rune::Tracked::id(&app.transcripts), app.own_transcript_version(sid)).hash(&mut h);
+        app.session(sid).and_then(opencode_kit::model::SessionInfo::revert).hash(&mut h);
         app.busy(sid).hash(&mut h);
     }
     h.finish()
@@ -361,7 +348,8 @@ pub fn active_anchor_stamp(app: &App) -> u64 {
     if let crate::message_nav::Cursor::Selected {
         session,
         prompt,
-        seek: crate::message_nav::Seek::Revealing
+        seek:
+            crate::message_nav::Seek::Revealing
             | crate::message_nav::Seek::Placing
             | crate::message_nav::Seek::Fresh { .. },
         ..
@@ -383,7 +371,8 @@ pub fn active_message(app: &App) -> Option<String> {
     if let crate::message_nav::Cursor::Selected {
         session,
         prompt,
-        seek: crate::message_nav::Seek::Revealing
+        seek:
+            crate::message_nav::Seek::Revealing
             | crate::message_nav::Seek::Placing
             | crate::message_nav::Seek::Fresh { .. },
         ..
@@ -422,25 +411,32 @@ fn message_id_at(t: &Transcript, idx: usize) -> Option<String> {
     }
 }
 
-fn row_message_id(t: &Transcript, rows: &session_view::timeline::Projection, idx: usize) -> Option<String> {
+fn row_message_id(
+    t: &Transcript,
+    rows: &session_view::timeline::Projection,
+    idx: usize,
+) -> Option<String> {
     for i in (0..=idx).rev() {
         let Some(r) = rows.get(i) else { continue };
         let id = match &r.content {
             RowContent::User { message, .. } => message_id_at(t, *message),
             RowContent::UserImages { id, .. } | RowContent::Pending { id, .. } => Some(id.clone()),
-            RowContent::TurnText { message, .. } | RowContent::Error { message, .. } => message_id_at(t, *message),
-            RowContent::Turn { start, end, .. } | RowContent::ToolImages { start, end, .. } => {
-                t.messages.get(*start..*end).and_then(|slice| {
-                    slice.iter().find_map(|m| match m {
-                        Message::Assistant(a) => Some(a.id.clone()),
-                        _ => None,
-                    })
-                })
+            RowContent::TurnText { message, .. } | RowContent::Error { message, .. } => {
+                message_id_at(t, *message)
             }
-            RowContent::TurnTail { reply, anchor, .. } | RowContent::TurnFooter { reply, anchor, .. } => {
-                reply.and_then(|m| message_id_at(t, m)).or_else(|| message_id_at(t, *anchor))
+            RowContent::Turn { start, end, .. } => {
+                let (end, _) = rows.turn_bounds(*start, *end, false);
+                t.messages.get(*start..end).and_then(|s| s.iter().find_map(|m| match m { Message::Assistant(a) => Some(a.id.clone()), _ => None }))
             }
-            RowContent::TurnDiff { from, .. } => Some(from.clone()),
+            RowContent::ToolImages { start, end, .. } => {
+                let (start, end) = (*start as usize, rows.turn_bounds(*start as usize, *end as usize, false).0);
+                t.messages.get(start..end).and_then(|s| s.iter().find_map(|m| match m { Message::Assistant(a) => Some(a.id.clone()), _ => None }))
+            }
+            RowContent::TurnTail { reply, anchor, .. }
+            | RowContent::TurnFooter { reply, anchor, .. } => {
+                reply.and_then(|m| message_id_at(t, m as usize)).or_else(|| message_id_at(t, *anchor as usize))
+            }
+            RowContent::TurnDiff { from, .. } => Some((&**from).to_owned()),
             _ => None,
         };
         if id.is_some() {
@@ -461,7 +457,8 @@ fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Option<(Strin
     for r in rows.iter() {
         match &r.content {
             RowContent::User { message, .. } => {
-                if matches!(t.messages.get(*message), Some(Message::User { id, .. }) if id == message_id) {
+                if matches!(t.messages.get(*message), Some(Message::User { id, .. }) if id == message_id)
+                {
                     return Some((r.key.clone(), true));
                 }
             }
@@ -476,16 +473,18 @@ fn find_row_for_message(app: &App, sid: &str, message_id: &str) -> Option<(Strin
                 }
             }
             RowContent::Turn { start, end, .. } => {
-                if t.messages
-                    .get(*start..*end)
-                    .is_some_and(|s| s.iter().any(|m| matches!(m, Message::Assistant(a) if a.id == message_id)))
-                {
+                let (end, _) = rows.turn_bounds(*start, *end, false);
+                if t.messages.get(*start..end).is_some_and(|s| {
+                    s.iter().any(|m| matches!(m, Message::Assistant(a) if a.id == message_id))
+                }) {
                     return Some((r.key.clone(), false));
                 }
             }
-            RowContent::TurnTail { reply, anchor, .. } | RowContent::TurnFooter { reply, anchor, .. } => {
-                let hit = reply.is_some_and(|m| matches!(t.messages.get(m), Some(Message::Assistant(a)) if a.id == message_id))
-                    || matches!(t.messages.get(*anchor), Some(Message::Assistant(a)) if a.id == message_id);
+            RowContent::TurnTail { reply, anchor, .. }
+            | RowContent::TurnFooter { reply, anchor, .. } => {
+                let hit = reply.is_some_and(|m| {
+                    matches!(t.messages.get(m as usize), Some(Message::Assistant(a)) if a.id == message_id)
+                }) || matches!(t.messages.get(*anchor as usize), Some(Message::Assistant(a)) if a.id == message_id);
                 if hit {
                     return Some((r.key.clone(), false));
                 }
@@ -504,8 +503,14 @@ fn apply_effect(effect: Option<TimelineNavEffect>, tx: &mut Tx) {
     }
 }
 
-/// Executes `Timeline:ScrollToMessage` (switching to `session_id` when known and not active).
-pub fn scroll_to_message(app: &mut App, session_id: String, message_id: String, highlight: bool, tx: &mut Tx) {
+/// Executes `Timeline.ScrollToMessage` (switching to `session_id` when known and not active).
+pub fn scroll_to_message(
+    app: &mut App,
+    session_id: String,
+    message_id: String,
+    highlight: bool,
+    tx: &mut Tx,
+) {
     let sid = if session_id.is_empty() {
         let Some(active) = app.active_session_id().map(str::to_owned) else { return };
         active
@@ -528,7 +533,13 @@ pub fn scroll_to_message(app: &mut App, session_id: String, message_id: String, 
     seek_in_active_session(app, &sid, message_id, highlight, tx);
 }
 
-fn seek_in_active_session(app: &mut App, sid: &str, message_id: String, highlight: bool, tx: &mut Tx) {
+fn seek_in_active_session(
+    app: &mut App,
+    sid: &str,
+    message_id: String,
+    highlight: bool,
+    tx: &mut Tx,
+) {
     if scroll_loaded(app, sid, &message_id, highlight, tx) {
         return;
     }
@@ -561,7 +572,10 @@ fn scroll_loaded(app: &mut App, sid: &str, message_id: &str, highlight: bool, tx
         let now = tx.clock();
         let slot = app.kernel.slots.get_mut(&TIMELINE_NAV);
         let eff = if highlight {
-            step(&mut slot.state, TimelineNavEvent::Pulse { session: sid.to_owned(), row_key, now })
+            step(
+                &mut slot.state,
+                TimelineNavEvent::Pulse { session: sid.to_owned(), row_key, now },
+            )
         } else {
             step(&mut slot.state, TimelineNavEvent::Clear)
         };
@@ -583,43 +597,83 @@ fn scroll_loaded(app: &mut App, sid: &str, message_id: &str, highlight: bool, tx
 /// Returns the currently pulse-highlighted timeline row key for `session`, if any.
 pub fn highlighted_row<'a>(app: &'a App, session: &str) -> Option<&'a str> {
     match &app.kernel.slots.get(&TIMELINE_NAV).state {
-        TimelineNavState::Pulsing { session: s, row_key, .. } if s == session => Some(row_key.as_str()),
+        TimelineNavState::Pulsing { session: s, row_key, .. } if s == session => {
+            Some(row_key.as_str())
+        }
         _ => None,
     }
 }
 
-/// Whether any running plugin surface currently depends on `Dep::TimelineActive`.
+thread_local! {
+    /// Monotonic counter bumped when the visible anchor moves while a running plugin surface
+    /// depends on `Dep::TimelineActive`. Keeps anchor scrolling off global `plugin_host::epoch()`.
+    static ACTIVE_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Bumped whenever any plugin's `reads`, `titlebar_answers`, or `pill_answers` mutates.
+    static READER_CACHE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Invalidates cached `has_render_reader` answers after `reads` / pill / titlebar cache mutations.
+pub(crate) fn invalidate_reader_cache() {
+    READER_CACHE_GEN.set(READER_CACHE_GEN.get().wrapping_add(1));
+}
+
+/// Current `Dep::TimelineActive` invalidation counter.
+pub fn active_version() -> u64 {
+    ACTIVE_VERSION.get()
+}
+
+/// Whether any running plugin surface, titlebar item, or composer pill currently depends on
+/// `Dep::TimelineActive`. Cached per window until reads or plugin lifecycle mutate.
 pub fn has_render_reader(app: &App) -> bool {
-    app.plugins
-        .running()
-        .any(|(_, p)| p.half.reads.borrow().values().any(|deps| deps.contains(&Dep::TimelineActive)))
+    let key = (READER_CACHE_GEN.get(), crate::plugin_host::contrib::epoch());
+    let slot = app.kernel.slots.untracked(&TIMELINE_NAV);
+    if let Some((rg, ce, hit)) = slot.cached_reader.get() && (rg, ce) == key {
+        return hit;
+    }
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let hit = plugins.running().any(|(_, p)| p.half.reads.borrow().values().any(|d| d.contains(&Dep::TimelineActive)))
+        || plugins.titlebar_answers.borrow().iter().any(|(_, e)| e.deps.contains(&Dep::TimelineActive))
+        || plugins.pill_answers.borrow().iter().any(|(_, e)| e.deps.contains(&Dep::TimelineActive));
+    slot.cached_reader.set(Some((key.0, key.1, hit)));
+    hit
 }
 
 /// Advances opening/paging/placing seeks, expires pulse highlights, and wakes render-only
-/// `Timeline:ActiveMessage()` readers when the visible anchor moves. Zero-cost when idle.
+/// `Timeline.ActiveMessage()` readers when the visible anchor moves. Zero-cost when idle.
 pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
     if has_render_reader(app) {
         let anchor = active_anchor_stamp(app);
         let prev = app.kernel.slots.untracked(&TIMELINE_NAV).last_render_anchor.replace(anchor);
         if prev != anchor {
-            crate::plugin_host::bump();
+            ACTIVE_VERSION.set(ACTIVE_VERSION.get().wrapping_add(1));
             changed = true;
         }
     }
+    if matches!(app.kernel.slots.untracked(&TIMELINE_NAV).state, TimelineNavState::Idle) { return changed; }
     let current = app.kernel.slots.untracked(&TIMELINE_NAV).state.clone();
     match current {
         TimelineNavState::Idle => changed,
         TimelineNavState::Placing { session, row_key, highlight } => {
             if app.active_session_id() != Some(session.as_str()) {
-                let _ = step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Clear);
+                let _ = step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Clear,
+                );
                 return true;
             }
-            let top = if app.narrow() { 0.0 } else { session_view::style::HEADER_H + session_view::style::timeline_top() };
+            let top = if app.narrow() {
+                0.0
+            } else {
+                session_view::style::HEADER_H + session_view::style::timeline_top()
+            };
             tx.scroll_key_to(row_key.clone(), top + 16.0);
             let now = tx.clock();
             let eff = if highlight {
-                step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Pulse { session, row_key, now })
+                step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Pulse { session, row_key, now },
+                )
             } else {
                 step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Clear)
             };
@@ -628,7 +682,10 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
         TimelineNavState::Pulsing { until, .. } => {
             if tx.clock() + 1e-3 >= until {
-                let _ = step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Tick { now: tx.clock() });
+                let _ = step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Tick { now: tx.clock() },
+                );
                 true
             } else {
                 changed
@@ -636,19 +693,37 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
         }
         TimelineNavState::Opening { session, message_id, highlight, deadline } => {
             if tx.clock() + 1e-3 >= deadline {
-                let _ = step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Tick { now: tx.clock() });
+                let _ = step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Tick { now: tx.clock() },
+                );
                 return true;
             }
-            if app.active_session_id() == Some(session.as_str()) && app.transcripts.contains_key(&session) {
+            if app.active_session_id() == Some(session.as_str())
+                && app.transcripts.contains_key(&session)
+            {
                 seek_in_active_session(app, &session, message_id, highlight, tx);
                 return true;
             }
             tx.wake_at(deadline);
             changed
         }
-        TimelineNavState::Paging { session, message_id, highlight, pages_loaded, first_msg_id, deadline } => {
-            if app.active_session_id() != Some(session.as_str()) || !app.live() || tx.clock() + 1e-3 >= deadline {
-                let _ = step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Clear);
+        TimelineNavState::Paging {
+            session,
+            message_id,
+            highlight,
+            pages_loaded,
+            first_msg_id,
+            deadline,
+        } => {
+            if app.active_session_id() != Some(session.as_str())
+                || !app.live()
+                || tx.clock() + 1e-3 >= deadline
+            {
+                let _ = step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Clear,
+                );
                 return true;
             }
             if scroll_loaded(app, &session, &message_id, highlight, tx) {
@@ -656,10 +731,16 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
             }
             let cur_first = first_message_id(app, &session);
             if cur_first != first_msg_id {
-                if pages_loaded < MAX_HISTORY_PAGES && session_view::TimelineHost::more_above(app, &session) {
+                if pages_loaded < MAX_HISTORY_PAGES
+                    && session_view::TimelineHost::more_above(app, &session)
+                {
                     let next_deadline = tx.clock() + SEEK_TIMEOUT_SECS;
-                    if let TimelineNavState::Paging { pages_loaded: p, first_msg_id: f, deadline: d, .. } =
-                        &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state
+                    if let TimelineNavState::Paging {
+                        pages_loaded: p,
+                        first_msg_id: f,
+                        deadline: d,
+                        ..
+                    } = &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state
                     {
                         *p += 1;
                         *f = cur_first;
@@ -669,11 +750,17 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
                     app.read_toward_place(&session, tx);
                     return true;
                 }
-                let _ = step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Clear);
+                let _ = step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Clear,
+                );
                 return true;
             }
             if !session_view::TimelineHost::more_above(app, &session) {
-                let _ = step(&mut app.kernel.slots.get_mut(&TIMELINE_NAV).state, TimelineNavEvent::Clear);
+                let _ = step(
+                    &mut app.kernel.slots.get_mut(&TIMELINE_NAV).state,
+                    TimelineNavEvent::Clear,
+                );
                 return true;
             }
             changed

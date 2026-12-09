@@ -34,7 +34,7 @@ pub enum LinkSource {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub struct AppLinkReview {
-    /// 128-bit CSPRNG hex token (never exposed to Luau plugins).
+    /// 128-bit CSPRNG hex token (never exposed to plugins).
     pub token: String,
     pub tab_id: u64,
     pub url: String,
@@ -694,7 +694,7 @@ impl App {
         }
     }
 
-    /// Handles a native click/key activation (`El::on_press_tx`) on the review bar's Open/Copy
+    /// Handles a native click/key activation (`El::on_press`) on the review bar's Open/Copy
     /// button. Never reachable from hover, timers, signals, third-party plugins, or MCP tools.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn confirm_app_link_review(&mut self, token: &str, tx: &mut Tx) {
@@ -748,7 +748,7 @@ impl App {
         tx.instant();
     }
 
-    /// Handles a native click/key activation (`El::on_press_tx`) on the review bar's Dismiss button.
+    /// Handles a native click/key activation (`El::on_press`) on the review bar's Dismiss button.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dismiss_app_link_review(&mut self, token: &str, tx: &mut Tx) {
         self.sync_app_link_reviews();
