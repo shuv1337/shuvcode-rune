@@ -111,8 +111,11 @@ pub fn password_for_base(base: &str) -> Option<String> {
     if svc.base == base.trim_end_matches('/') {
         return svc.password;
     }
+    // shuv1337 fork: a port alias only matches when both bases are loopback, so a Tailscale
+    // registration's password never goes to `DEFAULT_SERVER` on fallback.
     let port = local_port(base)?;
-    (svc.port == port).then_some(svc.password).flatten()
+    let svc_port = local_port(&svc.base)?;
+    (svc_port == port).then_some(svc.password).flatten()
 }
 
 /// The passwords a page was handed for its servers (`?password=` in its address), by base: a

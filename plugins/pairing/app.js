@@ -119,15 +119,10 @@ module.exports = plugin.defineApp((ctx) => {
         if (kind === "remote") {
             dispatch({ type: "requested", call, request: { kind: "get-remote" } });
         } else if (kind === "setRemote") {
-            dispatch({
-                type: "requested",
-                call,
-                request: {
-                    kind: "set-remote",
-                    enabled: payload.enabled === true,
-                    restart: payload.restart === true,
-                },
-            });
+            // shuv1337 fork: never change or start a local OpenCode service (`opencode service
+            // settings` / `opencode service start`), matching `sidecar::managed() == false`.
+            finish(call, null, "Shuvcode (Rune) does not manage or start a local OpenCode service.");
+            publish();
         } else if (kind === "setScreen") {
             const enabled = payload.enabled === true;
             if (hold(enabled)) {

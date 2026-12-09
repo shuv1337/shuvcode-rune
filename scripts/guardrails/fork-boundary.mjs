@@ -90,6 +90,9 @@ mustContain("apps/desktop/src/workspace/lifecycle/launch/boot.rs", 'rune::set_ap
 mustContain("apps/desktop/src/workspace/lifecycle/launch/boot.rs", 'let fallback = "Shuvcode (Rune)";', "canonical wasm window title");
 mustContain("crates/opencode-platform/src/telemetry.rs", 'otlp_lite::start("shuvcode-rune"', "canonical telemetry service name");
 mustContain("crates/opencode-storage/src/web.rs", 'const DB: &str = "shuvcode-rune-storage";', "canonical web IndexedDB name");
+mustContain("apps/desktop/src/shell/perf/export.rs", 'app: "shuvcode-rune"', "canonical perf export app slug");
+mustContain("apps/desktop/src/shell/diag/capture/io.rs", 'format!("shuvcode-rune/{ver}', "canonical .runecap build id");
+mustNotContain("apps/desktop/src/shell/diag/capture/io.rs", 'format!("opencode-rune/{ver}', "retired upstream .runecap build id");
 
 // 5. Web app identity + compatibility auth username
 mustContain("apps/web/index.html", "<title>Shuvcode (Rune)</title>", "canonical web title");
@@ -112,12 +115,17 @@ const sidecar = read("apps/desktop/src/workspace/servers/sidecar/mod.rs");
 if (sidecar !== null && !/pub fn managed\(\) -> bool \{\s*(?:\/\/[^\n]*\n\s*)*false\s*\}/.test(sidecar)) {
   errors.push("apps/desktop/src/workspace/servers/sidecar/mod.rs: sidecar::managed() must unconditionally return false");
 }
+mustContain("plugins/pairing/app.js", "// shuv1337 fork: never change or start a local OpenCode service", "fork delta: Pairing never changes or starts a local OpenCode service");
+mustNotContain("plugins/pairing/app.js", 'kind: "set-remote"', "fork delta: Pairing setRemote must not dispatch a service change");
 const localService = read("crates/opencode-kit/src/local_service.rs");
 if (localService !== null) {
   const shuvIdx = localService.indexOf('.join("shuvcode")');
   const ocIdx = localService.indexOf('.join("opencode")');
   if (shuvIdx === -1 || ocIdx === -1 || shuvIdx > ocIdx) {
     errors.push("crates/opencode-kit/src/local_service.rs: must check shuvcode/service.json before opencode/service.json");
+  }
+  if (!localService.includes("let svc_port = local_port(&svc.base)?;")) {
+    errors.push("crates/opencode-kit/src/local_service.rs: password port aliases must require a loopback service base");
   }
 }
 mustContain("crates/opencode-kit/src/client.rs", 'DEFAULT_SERVER: &str = "http://127.0.0.1:4919"', "fork delta: Shuvcode default port 0x1337");
