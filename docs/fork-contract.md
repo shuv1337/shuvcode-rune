@@ -153,6 +153,25 @@ comments so every `upstream/dev` merge is predictable:
      `windows/peer.rs` and `workspace/projects.rs`. `session/menu.rs`'s Open
      switches to the session's server for good, as the session search does,
      so the opened page's folder check asks that server.
+7. **GPT service tiers as speeds**:
+   - `crates/session-view/src/pickers/tier_speeds.rs` infers speed metadata
+     for recognized tier suffixes when the same provider lists the base and
+     the payload corroborates the tier with `body.service_tier` or `modelID`.
+     `pickers/mod.rs` declares the fork module and `pickers/shared.rs` calls
+     it after reading explicit speeds, which take precedence. Tier models
+     fold under the base and remain selectable for sending.
+   - `features/connect/src/list_intern.rs` retains explicit speed metadata
+     and the two corroborating fields when compacting the model catalog.
+   - `crates/session-view/src/pickers/view.rs` exposes a Standard speed trigger
+     like the Default effort trigger so the composer can open the Speed menu
+     before a speed is selected; `pickers/host.rs` labels the menu's speeds
+     as the trigger does ("Standard", "Fast", "Ultrafast").
+   - `apps/desktop/src/shell/view/composer.rs` budgets the speed button in the
+     toolbar's fold widths (`folds`' `[effort, speed]`): a chosen speed always
+     shows, Standard only where it fits, as Default effort.
+   - `tier_speeds::show_bases` keeps a base model shown whenever one of its
+     speeds would be, so Desktop's newest-per-family default can't hide a
+     family behind its folded tier.
 
 ## Regular Upstream Sync Policy
 
@@ -169,7 +188,7 @@ Keep `dev` in sync with `upstream/dev` regularly using plain `git` and
    ```sh
    scripts/fork-sync.sh --merge
    ```
-3. Resolve any conflicts by preserving the six deliberate deltas and the
+3. Resolve any conflicts by preserving the seven deliberate deltas and the
    canonical identity table above while accepting upstream changes everywhere
    else. See [recorded resolutions](upstream-sync/fork-resolutions.md).
 4. Run validation gates:

@@ -198,8 +198,9 @@ pub trait PickerHost: ComposerHost {
             Kind::Speed => super::presets::ordered_speeds(&pk.speeds_for(&selection.model.key()))
                 .into_iter()
                 .map(|sp| match sp {
-                    None => Item::new("standard", opencode_i18n::t!("composer.speed.standard")),
-                    Some(id) => Item::new(id.clone(), id),
+                    // shuv1337 fork: the speeds read as the trigger shows them ("Standard", "Fast").
+                    None => Item::new("standard", capitalize(opencode_i18n::t!("composer.speed.standard"))),
+                    Some(id) => Item::new(id.clone(), capitalize(&id)),
                 })
                 .collect(),
             Kind::Project => self.picker_projects(),

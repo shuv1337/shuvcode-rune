@@ -143,6 +143,15 @@ mustContain("apps/desktop/src/shell/view/home/servers.rs", "all_hosts::leave(", 
 mustContain("apps/desktop/src/shell/view/home/projects.rs", "all_hosts::leave(", "fork delta: choosing a project leaves All hosts");
 mustContain("apps/desktop/src/workspace/projects.rs", "all_hosts::register(", "fork delta: All hosts state and poll registered");
 mustContain("apps/desktop/src/session/menu.rs", "crate::servers::runtime::switch(self, server);", "fork delta: a menu's Open works against the session's server for good");
+// GPT service tiers as speeds and the composer entry point at standard speed.
+mustContain("crates/session-view/src/pickers/shared.rs", "tier_speeds::infer(models, &mut self.speeds);", "fork delta: infer unmarked service tiers");
+mustContain("crates/session-view/src/pickers/mod.rs", "mod tier_speeds;", "fork delta: service-tier inference module");
+mustContain("crates/session-view/src/pickers/view.rs", 'el().key("speed-slot").hover_group_focus()', "fork delta: reveal the Standard speed trigger in the composer");
+mustContain("crates/session-view/src/pickers/shared.rs", "tier_speeds::show_bases(", "fork delta: a shown speed keeps its base shown");
+mustContain("crates/session-view/src/pickers/host.rs", 'Item::new(id.clone(), capitalize(&id))', "fork delta: speed menu labels match the trigger");
+mustContain("apps/desktop/src/shell/view/composer.rs", "[effort, speed]: [Option<&str>; 2]", "fork delta: the speed button is budgeted in the toolbar folds");
+mustContain("apps/desktop/src/shell/view/composer.rs", ".filter(|_| speed_shows)", "fork delta: Standard speed shows only where it fits");
+mustContain("features/connect/src/list_intern.rs", 'v["body"]["service_tier"]', "fork delta: preserve tier evidence in compact catalogs");
 const forkThemes = read("apps/desktop/assets/shuvcode-themes.json");
 if (forkThemes !== null) {
   try {

@@ -585,9 +585,16 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
     let default_effort = model.variant.is_empty() || model.variant == "default";
     let badge = (!presets).then(|| session_view::pickers::view::model_trigger_badge(s, &model.key())).flatten();
     let badge_text = badge.as_ref().map(|(l, _)| l.as_str());
-    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), model_w, badge_text, effort, mic.is_some(), dictating);
-    let fold = fold_with((!presets && s.has_effort()).then_some(effort.as_str()).filter(|_| !default_effort));
-    let effort_shows = !presets && s.has_effort() && fold.effort && (!default_effort || fold_with(Some(effort.as_str())) == fold);
+    // shuv1337 fork: the speed's button is budgeted with the effort's; a chosen speed always shows,
+    // Standard only where it fits, as Default effort.
+    let speed = (!presets).then(|| session_view::pickers::view::speed_label(s)).flatten();
+    let chosen_speed = speed.as_ref().filter(|(_, standard)| !standard).map(|(l, _)| l.as_str());
+    let fold_with = |effort: Option<&str>, speed: Option<&str>| folds(s, scope, agent.as_deref(), model_w, badge_text, [effort, speed], mic.is_some(), dictating);
+    let fold = fold_with((!presets && s.has_effort()).then_some(effort.as_str()).filter(|_| !default_effort), chosen_speed);
+    let effort_shows = !presets && s.has_effort() && fold.effort && (!default_effort || fold_with(Some(effort.as_str()), chosen_speed) == fold);
+    let speed_shows = speed.as_ref().is_some_and(|(label, standard)| {
+        !standard || (fold.effort && fold_with(effort_shows.then_some(effort.as_str()), Some(label.as_str())) == fold)
+    });
     let agent = agent.and_then(|name| match fold.agent {
         Agent::Name => Some(picker_trigger(s, p, Kind::Agent, &name, p.muted, fold.chevrons)),
         Agent::Icon => Some(agent_icon(s, p, &name)),
@@ -603,7 +610,7 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
         if effort_shows {
             out.push(hidden(session_view::pickers::view::effort_trigger(s, p, &model.variant, fold.chevrons)));
         }
-        if let Some(sp) = session_view::pickers::view::speed_trigger(s, p, fold.chevrons) {
+        if let Some(sp) = session_view::pickers::view::speed_trigger(s, p, fold.chevrons).filter(|_| speed_shows) {
             out.push(hidden(sp));
         }
     }
@@ -638,7 +645,8 @@ fn folds(
     // The model's label's `[no_chevron, chevron]` widths (`model_label_w`).
     model_w: [f32; 2],
     badge: Option<&str>,
-    effort: Option<&str>,
+    // shuv1337 fork: the effort's and the speed's labels, each only while its button shows.
+    [effort, speed]: [Option<&str>; 2],
     mic: bool,
     dictating: bool,
 ) -> narrow::Toolbar {
@@ -652,6 +660,7 @@ fn folds(
     let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
     let model_w = model_w.map(|w| w + badge_w);
     let effort_w = effort.map(|e| narrow::text_w(e, UI));
+    let speed_w = speed.map(|e| narrow::text_w(e, UI));
     let picker_chevrons = session_view::pickers::view::caret_for(&s.diag.knobs, Kind::Model, true).takes_room();
     // A ghost button: 11 in, then the chevron 4 after the label and 7 from the end, or 11.
     let chip = |text_w: f32, chevron: bool| 11.0 + text_w + if chevron { 27.0 } else { 11.0 };
@@ -678,6 +687,9 @@ fn folds(
         let whole = chip(model_w[usize::from(picker_chev)], picker_chev);
         push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
         if let Some(w) = effort_w.filter(|_| t.effort) {
+            push(chip(w, picker_chev));
+        }
+        if let Some(w) = speed_w {
             push(chip(w, picker_chev));
         }
         sum + 2.0 * (count - 1) as f32
