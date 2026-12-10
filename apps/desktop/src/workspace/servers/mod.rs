@@ -5,6 +5,8 @@
 //! keys them, one list every window shares: a server is added to the app, not switched to by a
 //! window. Add server and Edit server are [`dialog`], over [`machine`].
 
+// shuv1337 fork: Home's All hosts list.
+pub mod all_hosts;
 pub mod dialog;
 mod half;
 pub mod health;
