@@ -297,14 +297,30 @@ pub fn triggers<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
     out
 }
 
-/// The speed's button when the preset menu is off and a non-standard speed is active
-/// (`packages/app/src/composer/editor/editor.tsx:613-625`, `opencode#69456`).
+/// The speed's button when the preset menu is off and the model has speeds.
+/// shuv1337 fork: show Standard like Default effort so speeds are discoverable in the composer.
+/// Official hides the standard speed (`packages/app/src/composer/editor/editor.tsx:613-625`, `opencode#69456`).
 pub fn speed_trigger<S: PickerHost>(s: &S, p: &Pal, chevron: bool) -> Option<El> {
+    let (label, standard) = speed_label(s)?;
+    if !standard {
+        return Some(trigger(s, p, Kind::Speed, &label, p.muted, chevron));
+    }
+    let button = trigger(s, p, Kind::Speed, &label, p.muted, chevron).opacity_motion(rune::Anim::INSTANT);
+    let shown = crate::style::hover_none() || s.pickers().open() == Some(Kind::Speed) || s.pickers().composer_hovered;
+    let button = if shown { button } else { button.group_opacity(0.0, 1.0) };
+    Some(el().key("speed-slot").hover_group_focus().hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT).child(button))
+}
+
+/// shuv1337 fork: the speed button's label ("Standard", "Fast", "Ultrafast") and whether it is the
+/// standard speed, for the trigger and the composer's fold budget; none when the model has no speeds.
+pub fn speed_label<S: PickerHost>(s: &S) -> Option<(String, bool)> {
     if !s.has_speeds() {
         return None;
     }
-    let speed = s.current_speed()?;
-    Some(trigger(s, p, Kind::Speed, &speed, p.muted, chevron))
+    Some(match s.current_speed() {
+        Some(speed) => (capitalize(&speed), false),
+        None => (capitalize(opencode_i18n::t!("composer.speed.standard")), true),
+    })
 }
 
 /// The effort's button. "Default", the absence of a choice, shows only while the pointer is

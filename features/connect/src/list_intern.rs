@@ -268,6 +268,20 @@ fn slim_models(raw: &Value) -> Value {
         if let Some(family) = v["family"].as_str().filter(|s| !s.is_empty()) {
             m.insert("family".to_owned(), Value::String(family.to_owned()));
         }
+        // shuv1337 fork: keep speed metadata and tier evidence in compact catalogs. `modelID` alone
+        // corroborates tiers whose request field lives elsewhere (Anthropic's `body.speed`).
+        if let Some(model_id) = v["modelID"].as_str().filter(|id| Some(*id) != v["id"].as_str()) {
+            m.insert("modelID".to_owned(), Value::String(model_id.to_owned()));
+        }
+        if let Some(tier) = v["body"]["service_tier"].as_str().filter(|tier| !tier.is_empty()) {
+            m.insert("body".to_owned(), serde_json::json!({ "service_tier": tier }));
+        }
+        if let Some(speed) = slim_speed(&v["experimental"]["speed"]) {
+            m.insert("experimental".to_owned(), serde_json::json!({ "speed": speed }));
+        }
+        if let Some(speed) = slim_speed(&v["speed"]) {
+            m.insert("speed".to_owned(), speed);
+        }
         let released = &v["time"]["released"];
         if released.as_f64().is_some_and(|r| r != 0.0) {
             let mut tm = Map::with_capacity(1);
@@ -298,6 +312,16 @@ fn slim_models(raw: &Value) -> Value {
         out.push(Value::Object(m));
     }
     Value::Array(out)
+}
+
+// shuv1337 fork: project only the fields that the picker's speed decoder reads.
+fn slim_speed(speed: &Value) -> Option<Value> {
+    speed["base"].as_str().filter(|b| !b.is_empty())?;
+    Some(serde_json::json!({
+        "base": speed["base"].as_str(),
+        "id": speed["id"].as_str(),
+        "faster": speed["faster"].as_bool(),
+    }))
 }
 
 fn insert_provider(m: &mut Map<String, Value>, v: &Value) {

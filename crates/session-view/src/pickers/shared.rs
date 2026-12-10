@@ -161,6 +161,8 @@ impl ParsedModels {
                 self.families.insert(key, shared);
             }
         }
+        super::tier_speeds::infer(models, &mut self.speeds); // shuv1337 fork: fill in unmarked service tiers.
+        super::tier_speeds::show_bases(&mut self.models, &self.speeds); // shuv1337 fork: a shown speed shows its base.
         self.speeds.shrink_to_fit();
         self.promotions.shrink_to_fit();
         self.families.shrink_to_fit();
