@@ -553,6 +553,8 @@ impl Feature<App> for ProjectsFeature {
         builder
             .register_slot(&REMOTE_PICKER)
             .register_slot(&HOME_STATE);
+        // shuv1337 fork: Home's All hosts list.
+        crate::view::home::all_hosts::register(builder);
         #[cfg(not(target_arch = "wasm32"))]
         builder.add_command(
             CommandEntry::<App>::from_key(

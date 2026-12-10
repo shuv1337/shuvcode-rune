@@ -3,6 +3,8 @@ use crate::session_menu::{Spot, Target};
 use opencode_i18n::t;
 use rune_kit::{ScrollBar, ScrollBarStyle};
 
+// shuv1337 fork: Home's All hosts list.
+pub(crate) mod all_hosts;
 pub(crate) mod fold;
 pub(crate) mod browse;
 pub(crate) mod list;
@@ -107,7 +109,8 @@ pub(crate) fn home(s: &App, p: &Pal, [panel_w, panel_h]: [f32; 2], window: [f32;
     let grid_max = if scope { SCOPED_MAX } else { GRID_MAX };
     let grid_w = panel.min(grid_max) - 2.0 * pad;
     let column_w = if tier == Tier::Wide && !scope { (grid_w - PROJECTS_W - GRID_GAP).min(SESSIONS_MAX) } else { grid_w };
-    let sessions = sessions_column(s, p, selected, tier, scope, column_w, window_h);
+    // shuv1337 fork: All hosts lists every server's sessions in this pane.
+    let sessions = if all_hosts::shown(s) { all_hosts::sessions_column(s, p, tier, column_w, scope, selected) } else { sessions_column(s, p, selected, tier, scope, column_w, window_h) };
     let grid = match tier {
         _ if scope => col().key("home-grid").w_full().max_w(SCOPED_MAX).px(pad).child(sessions),
         Tier::Wide => row().key("home-grid").w_full().max_w(GRID_MAX).px(pad).gap(GRID_GAP).child(projects::column(s, p, selected, true, panel_h)).child(sessions),

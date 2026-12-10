@@ -138,6 +138,21 @@ comments so every `upstream/dev` merge is predictable:
      theme every other lays its tokens over and the picker lists first;
      `DEFAULT` is `s2-dark`, the theme a new profile starts in and an unknown
      saved id falls back to. Every built-in theme stays in the picker.
+6. **Home's All hosts list**:
+   - `apps/desktop/src/shell/view/home/all_hosts.rs`: once Home lists more than one server, an
+     `All hosts` row heads the projects column. Chosen,
+     the sessions pane lists every listed server's newest root sessions in one
+     list, newest first and grouped by day, each row naming its project and
+     host, and opens a row on its own server. The choice is saved for every
+     window (`shuvcode.home.allHosts` in `opencode.global.dat`) until a server
+     or project row is chosen.
+   - Fork-owned readers: `workspace/servers/all_hosts.rs` (parked halves) and
+     `workspace/windows/peer/all_hosts.rs` (a parked server's copy). Upstream
+     files carry one-line hooks marked `shuv1337 fork:` in `home.rs`,
+     `home/servers.rs`, `home/projects.rs`, `servers/mod.rs`,
+     `windows/peer.rs` and `workspace/projects.rs`. `session/menu.rs`'s Open
+     switches to the session's server for good, as the session search does,
+     so the opened page's folder check asks that server.
 
 ## Regular Upstream Sync Policy
 
@@ -154,7 +169,7 @@ Keep `dev` in sync with `upstream/dev` regularly using plain `git` and
    ```sh
    scripts/fork-sync.sh --merge
    ```
-3. Resolve any conflicts by preserving the five deliberate deltas and the
+3. Resolve any conflicts by preserving the six deliberate deltas and the
    canonical identity table above while accepting upstream changes everywhere
    else. See [recorded resolutions](upstream-sync/fork-resolutions.md).
 4. Run validation gates:

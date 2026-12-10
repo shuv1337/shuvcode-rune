@@ -136,6 +136,13 @@ mustContain("features/settings/src/pages/about.rs", "['s', 'h', 'u', 'v', 'c', '
 mustContain("crates/opencode-ui/src/themes.rs", 'BASE: &str = "oc-2"', "OpenCode stays the base theme every other lays its tokens over");
 mustContain("crates/opencode-ui/src/themes.rs", 'DEFAULT: &str = "s2-dark"', "fork delta: S2Code Dark is the default theme");
 mustContain("crates/opencode-ui/src/themes.rs", 'include_str!("../../../apps/desktop/assets/shuvcode-themes.json")', "fork delta: bundled fork themes");
+// Home's All hosts list and its hooks in upstream's Home.
+mustContain("apps/desktop/src/shell/view/home.rs", "all_hosts::sessions_column(", "fork delta: All hosts sessions pane");
+mustContain("apps/desktop/src/shell/view/home/servers.rs", "all_hosts::row_view(", "fork delta: All hosts row heads the grouped projects");
+mustContain("apps/desktop/src/shell/view/home/servers.rs", "all_hosts::leave(", "fork delta: choosing a server leaves All hosts");
+mustContain("apps/desktop/src/shell/view/home/projects.rs", "all_hosts::leave(", "fork delta: choosing a project leaves All hosts");
+mustContain("apps/desktop/src/workspace/projects.rs", "all_hosts::register(", "fork delta: All hosts state and poll registered");
+mustContain("apps/desktop/src/session/menu.rs", "crate::servers::runtime::switch(self, server);", "fork delta: a menu's Open works against the session's server for good");
 const forkThemes = read("apps/desktop/assets/shuvcode-themes.json");
 if (forkThemes !== null) {
   try {
