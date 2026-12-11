@@ -59,10 +59,10 @@ pub(super) fn infer(models: &Value, speeds: &mut HashMap<Box<str>, ModelSpeed>) 
 pub(super) fn show_bases(models: &mut [Model], speeds: &HashMap<Box<str>, ModelSpeed>) {
     let shown: HashSet<String> = models
         .iter()
-        .filter(|m| !m.hidden)
-        .filter_map(|m| speeds.get(m.key.as_ref()).map(|sp| format!("{}:{}", m.provider, sp.base)))
+        .filter(|m| !m.hidden())
+        .filter_map(|m| speeds.get(m.key.as_ref()).map(|sp| format!("{}:{}", m.provider(), sp.base)))
         .collect();
-    for m in models.iter_mut().filter(|m| m.hidden && shown.contains(m.key.as_ref())) {
-        m.hidden = false;
+    for m in models.iter_mut().filter(|m| m.hidden() && shown.contains(m.key.as_ref())) {
+        m.set_hidden(false);
     }
 }

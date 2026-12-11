@@ -1,23 +1,44 @@
 //! Session open lifecycle (`begin_open`, `poll_open`, `cancel_open`), windows showing a session
 //! nothing is reading yet, Retry, and obsolete-epoch requeueing (`session_pages.poll`).
 
-use std::sync::PoisonError;
-
 use crate::pickers::PickerHost as _;
 
-use super::{HOLD, Key, OpenEvent, Opening, Pages, QueueState, State, ready};
+use rune::time::Instant;
+
+use super::{
+    HOLD, HistoryEffect, HistoryEvent, Key, OpenEvent, Opening, Page, Pages, QueueState, STALL_AFTER, STILL_TRYING,
+    Stall, State, is_timed_history, ready,
+};
 
 impl Pages {
     /// Drops cached ready entries, queued cursor-paginated jobs, failed cooldowns, and bridge user
     /// tracking for `id` when its pagination cursors are invalidated (revert, compaction, or
     /// `400 InvalidCursorError`).
     pub(super) fn invalidate_session(&self, id: &str) {
-        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.shared.lock_mut();
         let QueueState::Running(q) = &mut *guard else { return };
         q.ready.retain(|e| e.page().key.id != id);
         q.jobs.retain(|j| !(j.key.id == id && j.cursor.is_some() && !j.one));
         q.failed.retain(|k, _| k.id != id);
         q.bridge_users.remove(id);
+    }
+
+    /// Whether `key` is already loaded (or live-synced + adopted), queued, or in flight at the
+    /// current epoch so hover prefetch needs no timer or worker wake.
+    pub(super) fn has_cached_or_inflight(&self, key: &Key, synced: bool) -> bool {
+        if key.updated == 0 {
+            return false;
+        }
+        let guard = self.shared.lock();
+        let QueueState::Running(q) = &*guard else { return false };
+        ready::has_key(&q.ready, key, q.epoch)
+            || (synced
+                && q.ready.iter().any(|e| {
+                    matches!(e, ready::ReadyEntry::Adopted(p) if p.epoch == q.epoch && p.key == *key && p.explicit_open)
+                }))
+            || q.active.contains(&(q.epoch, key.clone(), None, true))
+            || q.active.contains(&(q.epoch, key.clone(), None, false))
+            || q.jobs.iter().any(|j| j.epoch == q.epoch && j.key == *key && j.cursor.is_none() && !j.one)
     }
 }
 
@@ -114,16 +135,68 @@ impl crate::App {
         }
     }
 
-    pub fn prefetch_session(&self, key: &str) {
-        // A draft tab has no session to read yet, and another server's tab reads as it opens.
+    fn resolve_prefetch_target<'a>(&'a self, key: &'a str) -> Option<(opencode_kit::servers::ServerKey, &'a str)> {
+        let server = crate::servers::runtime::active(self);
         let id = match self.tab(key) {
-            Some(t) if t.is_draft() || t.server != *crate::servers::runtime::active(self) => return,
+            Some(t) if t.is_draft() || t.server != *server => return None,
             Some(t) => t.id.as_str(),
+            None if is_remote_tab_uid(key) => return None,
             None => key,
         };
+        Some((server.clone(), id))
+    }
+
+    fn is_prefetch_cached(&self, id: &str) -> bool {
+        if self.queue.starts.has(id) {
+            return true;
+        }
+        let Some(pages) = &self.pages.pool else { return false };
+        let has_t = rune::Tracked::untracked(&self.transcripts).contains_key(id);
+        let synced = has_t && self.pages.sync.live(id) && !self.launch.cold_transcripts.contains_key(id);
+        let healthy_synced = synced && !crate::reconnect::down(self);
+        if healthy_synced && self.route == crate::Route::here(id.to_owned()) {
+            return true;
+        }
+        pages.has_cached_or_inflight(&self.page_key(id), healthy_synced)
+    }
+
+    fn prefetch_session_id(&self, id: &str) {
         // A session near the pointer or the keyboard: what its screen draws from plugins starts ahead.
         crate::plugin_host::dormant::near_session(self, id);
         self.prefetch_page(id);
+    }
+
+    pub fn prefetch_session(&self, key: &str) {
+        // A draft tab has no session to read yet, and another server's tab reads as it opens.
+        let Some((_, id)) = self.resolve_prefetch_target(key) else { return };
+        self.prefetch_session_id(id);
+    }
+
+    /// Debounced hover prefetch: avoids firing `prefetch_session` and dormant-plugin wakes on
+    /// every row passing under a stationary pointer during trackpad/wheel scrolling.
+    pub(crate) fn hover_prefetch(&self, key: &str, inside: bool, tx: &mut rune::Tx) {
+        let event = if inside {
+            match self.resolve_prefetch_target(key).filter(|(_, id)| !self.is_prefetch_cached(id)) {
+                Some((server, id)) => HoverPrefetchEvent::Enter { key, server, id, now: tx.clock() },
+                None => HoverPrefetchEvent::Clear,
+            }
+        } else {
+            HoverPrefetchEvent::Leave { key }
+        };
+        let effect = {
+            let mut st = self.kernel.slots.untracked(&HOVER_PREFETCH).0.borrow_mut();
+            step_hover_prefetch(&mut st, event)
+        };
+        apply_hover_prefetch(self, effect, tx);
+    }
+
+    /// Cancels any pending hover prefetch (e.g. when scroll starts or window blurs).
+    pub(crate) fn clear_hover_prefetch(&self, tx: &mut rune::Tx) {
+        let effect = {
+            let mut st = self.kernel.slots.untracked(&HOVER_PREFETCH).0.borrow_mut();
+            step_hover_prefetch(&mut st, HoverPrefetchEvent::Clear)
+        };
+        apply_hover_prefetch(self, effect, tx);
     }
 
     /// Reads session `id`'s newest page on the speculative lane, as launch warms the newest
@@ -173,34 +246,42 @@ impl crate::App {
                 crate::Route::Session { id, server } if server == crate::servers::runtime::active(self) => Some(id.as_str()),
                 _ => None,
             };
-            if let Some(pool) = &self.pages.pool {
-                pool.set_active(active);
-            }
+            rune::Tracked::untracked(&self.pages).set_active(active);
+            crate::session::meta::open::on_cancel_open(self, tx);
             let _ = self.show_draft();
             session_view::jump::settle(self, tx);
         }
     }
 
     pub fn begin_open(&mut self, id: &str, tx: &mut rune::Tx) {
+        self.begin_open_mode(id, crate::session::meta::open::OpenMode::Immediate, tx);
+    }
+
+    pub(crate) fn begin_open_mode(&mut self, id: &str, mode: crate::session::meta::open::OpenMode, tx: &mut rune::Tx) {
         self.close_picker(false);
         crate::subagents::shells::set_open(self, false);
         *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
         let from = self.opening.as_ref().filter(|o| !o.loading()).map_or_else(|| (*self.route).clone(), |o| o.from.clone());
         *self.opening = Some(Opening::new(id, from, self.transcripts.contains_key(id), *self.clock));
-        self.open_now(id, tx);
+        self.open_now_mode(id, mode, tx);
         self.open_page(id, tx);
         self.poll_open(tx);
         if self.opening.is_some() { tx.wake_after(HOLD); }
     }
 
     pub(crate) fn poll_open(&mut self, tx: &mut rune::Tx) -> bool {
-        let Some(opening) = &*self.opening else { return false };
-        if self.route != opening.from && self.route != crate::Route::here(opening.id.clone()) {
+        let Some(opening) = rune::Tracked::untracked(&self.opening) else { return false };
+        if *rune::Tracked::untracked(&self.route) != opening.from
+            && *rune::Tracked::untracked(&self.route) != crate::Route::here(opening.id.clone())
+        {
             *self.opening = None;
             return false;
         }
         let id = opening.id.clone();
-        let ready = opening.received() && self.transcripts.get(&id).is_some_and(|t| self.composer_ext.attach.transcript_ready(t));
+        let ready = opening.received()
+            && rune::Tracked::untracked(&self.transcripts)
+                .get(&id)
+                .is_some_and(|t| self.composer_ext.attach.transcript_ready(t));
         if ready {
             *self.opening = None;
             // Mount the finished transcript at its end, or where it was read, without
@@ -245,41 +326,131 @@ impl crate::App {
     /// its pages being evicted, reads it again instead of leaving the page without messages.
     pub(super) fn read_shown_session(&mut self, tx: &mut rune::Tx) -> bool {
         crate::launch::saved::page_tab::left(self);
-        let shown = match &*self.route {
-            crate::Route::Session { id, .. } => Some(id.as_str()),
-            _ => None,
-        };
-        if self.launch.shown_read.as_deref().is_some_and(|read| shown != Some(read) || self.transcripts.contains_key(read)) {
-            self.launch.shown_read = None;
-        }
-        let crate::Route::Session { id, server } = &*self.route else { return false };
-        if *server != *crate::servers::runtime::active(self) {
-            return false;
-        }
-        if !self.transcripts.contains_key(id) {
-            let id = id.clone();
-            if self.pages.has_loaded(&id) {
-                let active_srv = crate::servers::runtime::active(self).clone();
-                crate::restore::clear_boot_preview(self, &active_srv, &id);
-            } else if crate::restore::hydrate_boot_preview(self, &id) {
-                if self.live() && self.pages.has_pool() {
-                    self.open_page(&id, tx);
-                }
-                session_view::jump::settle(self, tx);
-                return true;
+        if rune::Tracked::untracked(&self.launch).shown_read.is_some() {
+            let shown = match rune::Tracked::untracked(&self.route) {
+                crate::Route::Session { id, .. } => Some(id.as_str()),
+                _ => None,
+            };
+            let clear = rune::Tracked::untracked(&self.launch)
+                .shown_read
+                .as_deref()
+                .is_some_and(|read| shown != Some(read) || rune::Tracked::untracked(&self.transcripts).contains_key(read));
+            if clear {
+                self.launch.shown_read = None;
             }
         }
-        let crate::Route::Session { id, .. } = &*self.route else { return false };
-        if !self.live() || self.pages.pool.is_none() || self.opening.is_some() || self.transcripts.contains_key(id) || self.queue.starts.has(id) {
-            return false;
-        }
-        if self.launch.shown_read.as_deref() == Some(id.as_str()) {
+        let crate::Route::Session { id, server } = rune::Tracked::untracked(&self.route) else { return false };
+        if *server != *crate::servers::runtime::active(self)
+            || rune::Tracked::untracked(&self.transcripts).contains_key(id)
+        {
             return false;
         }
         let id = id.clone();
+        if rune::Tracked::untracked(&self.pages).has_loaded(&id) {
+            let active_srv = crate::servers::runtime::active(self).clone();
+            crate::restore::clear_boot_preview(self, &active_srv, &id);
+        } else if crate::restore::hydrate_boot_preview(self, &id) {
+            if self.live() && rune::Tracked::untracked(&self.pages).has_pool() {
+                self.open_page(&id, tx);
+            }
+            session_view::jump::settle(self, tx);
+            return true;
+        }
+        if !self.live()
+            || !rune::Tracked::untracked(&self.pages).has_pool()
+            || rune::Tracked::untracked(&self.opening).is_some()
+            || rune::Tracked::untracked(&self.queue.starts).has(&id)
+            || rune::Tracked::untracked(&self.launch).shown_read.as_deref() == Some(id.as_str())
+        {
+            return false;
+        }
         self.launch.shown_read = Some(id.clone());
         self.begin_open(&id, tx);
         true
+    }
+
+    /// Says once, calmly, that the server has stayed silent, and takes it back when it answers.
+    pub(super) fn tell_stall(&mut self) -> bool {
+        let pages = rune::Tracked::untracked(&self.pages);
+        if pages.stall == Stall::Quiet && pages.pool.as_ref().is_none_or(|p| !p.is_stalled()) {
+            return false;
+        }
+        // A connection drop or an unsent prompt already has an inline status. A slow page
+        // read from the same outage must not also cover the composer with a waiting toast.
+        let silent = if self.unsent.waiting_for_link() || crate::reconnect::down(self) {
+            None
+        } else {
+            rune::Tracked::untracked(&self.pages).pool.as_ref().and_then(Pages::stalled_for)
+        };
+        let after = rune::Tracked::untracked(&self.pages).stall_after.unwrap_or(STALL_AFTER);
+        let cur = rune::Tracked::untracked(&self.pages).stall;
+        match (silent, cur) {
+            (Some(for_how_long), Stall::Quiet) if for_how_long >= after => {
+                self.pages.stall = Stall::Told { toast: crate::status_toast::waiting(self, STILL_TRYING) };
+                true
+            }
+            (None, Stall::Told { toast }) => {
+                self.pages.stall = Stall::Quiet;
+                crate::status_toast::dismiss_id(self, toast);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The event stream is back: the silence is over, whatever the open session's read says.
+    pub(crate) fn stream_back(&mut self) {
+        if let Some(pool) = &rune::Tracked::untracked(&self.pages).pool {
+            pool.forgive();
+        }
+        self.tell_stall();
+    }
+
+    pub(crate) fn stream_lost(&self) {
+        if let Some(pool) = &rune::Tracked::untracked(&self.pages).pool {
+            pool.clear_ready();
+        }
+    }
+
+    pub(super) fn schedule_history(&mut self, page: &Page, tx: &mut rune::Tx) {
+        let id = &page.key.id;
+        if self.route == crate::Route::here(id.clone())
+            && !page.history
+            && let Some(cursor) = &page.cursor
+        {
+            // Give the latest page its first frame before expanding history.
+            let id = id.clone();
+            let oldest = crate::context_window::oldest_position(&page.stubs);
+            self.step_history(&id, HistoryEvent::Latest { key: page.key.clone(), cursor, oldest, now: Instant::now() }, tx);
+        }
+    }
+
+    /// Steps `id`'s history and carries out what it asks for. True when what shows changed.
+    pub(super) fn step_history(&mut self, id: &str, event: HistoryEvent<'_>, tx: &mut rune::Tx) -> bool {
+        let server = self.pages.server().to_owned();
+        let effects = self.pages.histories.step(&server, id, event);
+        if is_timed_history(self.pages.histories.get(&server, id)) {
+            self.pages.has_timed.set(true);
+        }
+        let mut changed = false;
+        for effect in effects {
+            match effect {
+                HistoryEffect::Read { key, cursor, limit } => {
+                    let key = key.unwrap_or_else(|| self.page_key(id));
+                    if let Some(pages) = &self.pages.pool {
+                        pages.history(key, cursor, limit);
+                    }
+                }
+                HistoryEffect::WakeAfter(after) => tx.wake_after(after),
+                HistoryEffect::Settle => {
+                    if self.route == crate::Route::here(id.to_owned()) {
+                        session_view::jump::settle(self, tx);
+                    }
+                }
+                HistoryEffect::Repaint => changed = true,
+            }
+        }
+        changed
     }
 
     /// Adopts a `Page` popped from `pool.results` with zero-clone `Arc` unwrap, preserving full
@@ -358,4 +529,132 @@ impl crate::App {
             super::bridge::ReadOf::One => false,
         }
     }
+}
+
+/// How long the pointer must rest on a row before hover-triggered prefetch fires, so trackpad
+/// flings scrolling dozens of rows under a stationary cursor never trigger prefetch/plugin storms.
+const HOVER_PREFETCH_DELAY_SECS: f64 = 0.12;
+const HOVER_PREFETCH_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x686f_7670_7265_6674);
+
+/// Whether `key` has the `"{id}~{8-lowercase-hex}"` shape produced by [`crate::tabs::session_uid`]
+/// for non-sidecar servers (so a closed/unresolvable remote tab UID is never mistaken for a raw
+/// session ID when `App::tab(key)` returns `None`).
+fn is_remote_tab_uid(key: &str) -> bool {
+    key.rsplit_once('~').is_some_and(|(id, hex)| {
+        !id.is_empty()
+            && hex.len() == 8
+            && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum HoverPrefetchState {
+    #[default]
+    Idle,
+    Pending {
+        key: String,
+        server: opencode_kit::servers::ServerKey,
+        id: String,
+        due: f64,
+    },
+}
+
+enum HoverPrefetchEvent<'a> {
+    Enter {
+        key: &'a str,
+        server: opencode_kit::servers::ServerKey,
+        id: &'a str,
+        now: f64,
+    },
+    Leave {
+        key: &'a str,
+    },
+    Clear,
+    Tick {
+        now: f64,
+    },
+}
+
+enum HoverPrefetchEffect {
+    None,
+    WakeAt(f64),
+    CancelWake,
+    Prefetch {
+        server: opencode_kit::servers::ServerKey,
+        id: String,
+    },
+}
+
+fn step_hover_prefetch(state: &mut HoverPrefetchState, event: HoverPrefetchEvent<'_>) -> HoverPrefetchEffect {
+    match event {
+        HoverPrefetchEvent::Enter { key, server, id, now } => {
+            let due = now + HOVER_PREFETCH_DELAY_SECS;
+            *state = HoverPrefetchState::Pending {
+                key: key.to_owned(),
+                server,
+                id: id.to_owned(),
+                due,
+            };
+            HoverPrefetchEffect::WakeAt(due)
+        }
+        HoverPrefetchEvent::Leave { key } => {
+            if matches!(state, HoverPrefetchState::Pending { key: pending, .. } if pending == key) {
+                *state = HoverPrefetchState::Idle;
+                HoverPrefetchEffect::CancelWake
+            } else {
+                HoverPrefetchEffect::None
+            }
+        }
+        HoverPrefetchEvent::Clear => {
+            if matches!(state, HoverPrefetchState::Pending { .. }) {
+                *state = HoverPrefetchState::Idle;
+                HoverPrefetchEffect::CancelWake
+            } else {
+                HoverPrefetchEffect::None
+            }
+        }
+        HoverPrefetchEvent::Tick { now } => match state {
+            HoverPrefetchState::Idle => HoverPrefetchEffect::None,
+            HoverPrefetchState::Pending { due, .. } if now + 1e-6 < *due => HoverPrefetchEffect::WakeAt(*due),
+            HoverPrefetchState::Pending { .. } => {
+                let HoverPrefetchState::Pending { server, id, .. } = std::mem::take(state) else { unreachable!() };
+                HoverPrefetchEffect::Prefetch { server, id }
+            }
+        },
+    }
+}
+
+/// Untracked debouncer for pointer-hover session prefetches (`RefCell` keeps transient hover
+/// enter/leave transitions from bumping `Tracked` or triggering view commits).
+#[derive(Default)]
+pub(crate) struct HoverPrefetch(std::cell::RefCell<HoverPrefetchState>);
+
+impl HoverPrefetch {
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(*self.0.borrow(), HoverPrefetchState::Pending { .. })
+    }
+}
+
+pub(crate) static HOVER_PREFETCH: opencode_kernel::Slot<HoverPrefetch> = opencode_kernel::Slot::new();
+
+fn apply_hover_prefetch(s: &crate::App, effect: HoverPrefetchEffect, tx: &mut rune::Tx) {
+    match effect {
+        HoverPrefetchEffect::None => {}
+        HoverPrefetchEffect::WakeAt(due) => tx.wake_at_key(HOVER_PREFETCH_WAKE_KEY, due),
+        HoverPrefetchEffect::CancelWake => tx.cancel_wake(HOVER_PREFETCH_WAKE_KEY),
+        HoverPrefetchEffect::Prefetch { server, id } => {
+            if *crate::servers::runtime::active(s) == server {
+                s.prefetch_session_id(&id);
+            }
+        }
+    }
+}
+
+pub(crate) fn poll_hover_prefetch(s: &mut crate::App, now: f64, tx: &mut rune::Tx) -> bool {
+    let effect = {
+        let mut st = s.kernel.slots.untracked(&HOVER_PREFETCH).0.borrow_mut();
+        step_hover_prefetch(&mut st, HoverPrefetchEvent::Tick { now })
+    };
+    apply_hover_prefetch(s, effect, tx);
+    false
 }

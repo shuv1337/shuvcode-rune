@@ -4,9 +4,9 @@
 //! lives in `EDGE_X` (12 pt trailing padding). Faces sit one line plus one pad apart, so the
 //! face before rests just past the top ramp's clear end and the next just past the bottom's.
 //!
-//! The live face keeps one key (`{key}.live`) as the words change: it moves to the new face's
-//! place at once and the outgoing words take a fresh node. Whatever runs inside the live face
-//! (a shimmer's loops) carries on across a change instead of starting over.
+//! Each face keeps its own stable key (`{key}.f{p}`) for its full lifetime: the outgoing face
+//! stays mounted in place while rolling out through the top fade mask, and the incoming face
+//! mounts cleanly below the bottom mask without teleporting an existing key across `+pitch`.
 //!
 //! Width springs directly to the new text's width on the same frame the reel starts rolling
 //! (`SLIDE` + `width_leads`). The reel runs on an interruptible `Live<[f32; 2]>` track so
@@ -14,13 +14,18 @@
 //! interrupted mid-flight.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use rune::{Anim, AnimExt as _, Color, El, Live, TextStyle, Transition, el, row, text};
 
-use crate::roll::{EDGE_X, ROLL, SLIDE, WORD_PAD};
+use crate::roll::{EDGE_X, ROLL, RollStore, SLIDE, WORD_PAD, prefix_related};
 
-const MAX_DRUMS: usize = 512;
+const MAX_RETAINED_CAP: usize = 512;
+
+fn trim_slot_str(buf: &mut String) {
+    if buf.capacity() > MAX_RETAINED_CAP && buf.len() < MAX_RETAINED_CAP / 4 {
+        buf.shrink_to(MAX_RETAINED_CAP / 4);
+    }
+}
 
 #[derive(Clone)]
 struct Memory {
@@ -30,61 +35,16 @@ struct Memory {
     text: String,
     reel: Live<[f32; 2]>,
     seen: bool,
-    used: u64,
 }
 
 impl Default for Memory {
     fn default() -> Self {
-        Self {
-            faces: Vec::new(),
-            target: 0,
-            base: 0,
-            text: String::new(),
-            reel: Live::new([0.0, 0.0]),
-            seen: false,
-            used: 0,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Store {
-    drums: HashMap<String, Memory>,
-    tick: u64,
-}
-
-impl Store {
-    fn evict(&mut self, keep: &str) {
-        if self.drums.len() <= MAX_DRUMS {
-            return;
-        }
-        let mut order: Vec<(u64, String)> = self
-            .drums
-            .iter()
-            .filter(|(k, _)| k.as_str() != keep)
-            .map(|(k, m)| (m.used, k.clone()))
-            .collect();
-        order.sort_unstable();
-        let target = MAX_DRUMS * 3 / 4;
-        for (_, k) in order {
-            if self.drums.len() <= target {
-                break;
-            }
-            self.drums.remove(&k);
-        }
+        Self { faces: Vec::new(), target: 0, base: 0, text: String::new(), reel: Live::new([0.0, 0.0]), seen: false }
     }
 }
 
 thread_local! {
-    static DRUMS: RefCell<Store> = RefCell::new(Store::default());
-}
-
-/// True when `old` and `new` share a non-empty prefix relation (e.g. `" file"` <-> `" files"`,
-/// `" search"` <-> `" searches"`, `"a.rs"` -> `"a.rs, b.rs"`) so the face updates in place
-/// and the trailing edge uncovers/covers the added letters instead of rolling the whole word.
-fn prefix_related(old: &str, new: &str) -> bool {
-    let (a, b) = (old.trim(), new.trim());
-    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
+    static DRUMS: RefCell<RollStore<Memory>> = RefCell::new(RollStore::default());
 }
 
 /// Linear-masked vertical word drum builder.
@@ -187,9 +147,7 @@ impl<'a> Drum<'a> {
     pub fn build(self) -> El {
         let line = self.font.line_px();
         if self.reduced {
-            DRUMS.with(|cell| {
-                cell.borrow_mut().drums.remove(&self.key);
-            });
+            DRUMS.with(|cell| cell.borrow_mut().remove(&self.key));
             let face_el = match self.face {
                 Some(render) => render(&self.text, true),
                 None => {
@@ -236,46 +194,37 @@ impl<'a> Drum<'a> {
         let slot_w = content_w + 1.0 + edge_x;
 
         let (faces, target, base, reel) = DRUMS.with(|cell| {
-            let mut store = cell.borrow_mut();
-            store.tick += 1;
-            let tick = store.tick;
-            let mem = store.drums.entry(self.key.clone()).or_default();
-            mem.used = tick;
-            let previous = rune::memo::snapshot(&self.key, mem);
-            let mut next = (*previous).clone();
-            next.used = tick;
-
-            if !next.seen {
-                next.seen = true;
-                next.target = 0;
-                next.base = 0;
-                next.text = self.text.clone();
-                next.faces = vec![(0, self.text.clone())];
-                let _ = next.reel.snap([0.0, 0.0]);
-            } else if next.text != self.text {
-                if self.extend && prefix_related(&next.text, &self.text) {
-                    // Prefix-related change: update current face in place, width glides smoothly.
-                    next.text = self.text.clone();
-                    if let Some(last) = next.faces.iter_mut().find(|(p, _)| *p == next.target) {
-                        last.1 = self.text.clone();
+            cell.borrow_mut().update(&self.key, |next| {
+                if !next.seen {
+                    next.seen = true;
+                    next.target = 0;
+                    next.base = 0;
+                    next.text.clone_from(&self.text);
+                    next.faces = vec![(0, self.text.clone())];
+                    let _ = next.reel.snap([0.0, 0.0]);
+                } else if next.text != self.text {
+                    if self.extend && prefix_related(&next.text, &self.text) {
+                        // Prefix-related change: update current face in place, width glides smoothly.
+                        next.text.clone_from(&self.text);
+                        if let Some(last) = next.faces.iter_mut().find(|(p, _)| *p == next.target) {
+                            last.1.clone_from(&self.text);
+                            trim_slot_str(&mut last.1);
+                        } else {
+                            next.faces.push((next.target, self.text.clone()));
+                        }
                     } else {
+                        // Replace in place: roll vertically up through the linear mask.
+                        next.target += 1;
+                        next.text.clone_from(&self.text);
                         next.faces.push((next.target, self.text.clone()));
+                        let min_keep = next.target - 2;
+                        next.faces.retain(|(p, _)| *p >= min_keep);
+                        let _ = next.reel.set([0.0, -((next.target - next.base) as f32) * pitch]);
                     }
-                } else {
-                    // Replace in place: roll vertically up through the linear mask.
-                    next.target += 1;
-                    next.text = self.text.clone();
-                    next.faces.push((next.target, self.text.clone()));
-                    let min_keep = next.target - 2;
-                    next.faces.retain(|(p, _)| *p >= min_keep);
-                    let _ = next.reel.set([0.0, -((next.target - next.base) as f32) * pitch]);
+                    trim_slot_str(&mut next.text);
                 }
-            }
-
-            let out = (next.faces.clone(), next.target, next.base, next.reel.clone());
-            *mem = next;
-            store.evict(&self.key);
-            out
+                (next.faces.clone(), next.target, next.base, next.reel.clone())
+            })
         });
 
         let reel_anim = if self.delay > 0.0 {
@@ -290,6 +239,7 @@ impl<'a> Drum<'a> {
             .h(window)
             .frame_motion(Anim::INSTANT)
             .live_offset(reel.smooth_with(reel_anim))
+            .pixel_snap_offset(false)
             .transition(Transition::identity());
         if opencode_i18n::direction() == opencode_i18n::Direction::Rtl {
             strip = strip.ride_trailing();
@@ -305,7 +255,7 @@ impl<'a> Drum<'a> {
                 }
             };
             let face_y = (*p - base) as f32 * pitch + WORD_PAD;
-            let face_key = if is_live { format!("{}.live", self.key) } else { format!("{}.f{p}", self.key) };
+            let face_key = format!("{}.f{p}", self.key);
             // Keep each face at its own natural width (`fw`) even when `slot` shrinks: `slot` owns
             // the trailing `clip_fade_linear` mask, so an outgoing wider face wipes smoothly as
             // `slot` glides narrower instead of snapping to the new target width on frame 0.
@@ -317,7 +267,7 @@ impl<'a> Drum<'a> {
                 .h(line)
                 .center_y()
                 .transition(Transition::none())
-                // The live face jumps to its new place with the words; the reel rolls it.
+                // Faces stay pinned to their reel slot while the reel rolls them and the slot glides width.
                 .instant_changes()
                 .child(face_el);
             strip = strip.child(face_box);

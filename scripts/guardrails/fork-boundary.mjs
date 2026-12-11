@@ -97,7 +97,7 @@ mustNotContain("apps/desktop/src/shell/diag/capture/io.rs", 'format!("opencode-r
 // 5. Web app identity + compatibility auth username
 mustContain("apps/web/index.html", "<title>Shuvcode (Rune)</title>", "canonical web title");
 mustContain("apps/web/index.html", 'value="opencode"', "preserved HTTP Basic auth username");
-mustContain("apps/web/index.html", "opencode.global.dat:language", "preserved locale localStorage key");
+mustContain("apps/web/boot.js", "opencode.global.dat:language", "preserved locale localStorage key");
 mustContain("apps/web/pwa/manifest.webmanifest", '"name": "Shuvcode (Rune)"', "canonical PWA name");
 mustContain("apps/web/pwa/manifest.webmanifest", '"short_name": "Shuvcode"', "canonical PWA short_name");
 
@@ -108,6 +108,7 @@ mustContain("apps/desktop/scripts/package-linux.sh", "Package: shuvcode-rune", "
 mustContain("apps/desktop/scripts/package-linux.sh", "OPENCODE_RUNE_BUNDLE_CLI:-0", "fork delta: do not bundle opencode-cli by default");
 mustContain("apps/desktop/scripts/build-app.sh", 'APP_NAME=${OPENCODE_RUNE_APP_NAME:-Shuvcode (Rune)}', "canonical macOS app name");
 mustContain("apps/desktop/scripts/build-app.sh", 'BUNDLE_ID=${OPENCODE_RUNE_BUNDLE_ID:-dev.shuv.shuvcode-rune}', "canonical macOS bundle id");
+mustContain("apps/desktop/scripts/build-app.sh", "OPENCODE_RUNE_BUNDLE_CLI:-0", "fork delta: macOS does not bundle opencode-cli by default");
 mustContain("apps/installer/scripts/package.ps1", '$stem = "Shuvcode-Rune-$version-windows-$Arch"', "canonical Windows artifact stem");
 
 // 7. Deliberate fork deltas (sidecar disabled, shuvcode discovery, port 4919, upstream updater disabled)
@@ -144,14 +145,15 @@ mustContain("apps/desktop/src/shell/view/home/projects.rs", "all_hosts::leave(",
 mustContain("apps/desktop/src/workspace/projects.rs", "all_hosts::register(", "fork delta: All hosts state and poll registered");
 mustContain("apps/desktop/src/session/menu.rs", "crate::servers::runtime::switch(self, server);", "fork delta: a menu's Open works against the session's server for good");
 // GPT service tiers as speeds and the composer entry point at standard speed.
-mustContain("crates/session-view/src/pickers/shared.rs", "tier_speeds::infer(models, &mut self.speeds);", "fork delta: infer unmarked service tiers");
+mustContain("crates/session-view/src/pickers/shared/accumulate.rs", "tier_speeds::infer(models, &mut self.speeds);", "fork delta: infer unmarked service tiers");
 mustContain("crates/session-view/src/pickers/mod.rs", "mod tier_speeds;", "fork delta: service-tier inference module");
 mustContain("crates/session-view/src/pickers/view.rs", 'el().key("speed-slot").hover_group_focus()', "fork delta: reveal the Standard speed trigger in the composer");
-mustContain("crates/session-view/src/pickers/shared.rs", "tier_speeds::show_bases(", "fork delta: a shown speed keeps its base shown");
+mustContain("crates/session-view/src/pickers/shared/accumulate.rs", "tier_speeds::show_bases(", "fork delta: a shown speed keeps its base shown");
 mustContain("crates/session-view/src/pickers/host.rs", 'Item::new(id.clone(), capitalize(&id))', "fork delta: speed menu labels match the trigger");
-mustContain("apps/desktop/src/shell/view/composer.rs", "[effort, speed]: [Option<&str>; 2]", "fork delta: the speed button is budgeted in the toolbar folds");
-mustContain("apps/desktop/src/shell/view/composer.rs", ".filter(|_| speed_shows)", "fork delta: Standard speed shows only where it fits");
-mustContain("features/connect/src/list_intern.rs", 'v["body"]["service_tier"]', "fork delta: preserve tier evidence in compact catalogs");
+mustContain("apps/desktop/src/shell/view/composer/toolbar.rs", "[effort, speed]: [Option<&str>; 2]", "fork delta: the speed button is budgeted in the toolbar folds");
+mustContain("apps/desktop/src/shell/view/composer/toolbar.rs", ".filter(|_| speed_shows)", "fork delta: Standard speed shows only where it fits");
+mustContain("features/connect/src/list_intern/model.rs", 'v["body"]["service_tier"]', "fork delta: preserve tier evidence in compact catalogs");
+mustContain("features/connect/src/picker_reads/wire/catalogs.rs", 'm.service_tier = sc.read_opt_string(bd)?', "fork delta: preserve tier evidence in streaming catalogs");
 const forkThemes = read("apps/desktop/assets/shuvcode-themes.json");
 if (forkThemes !== null) {
   try {

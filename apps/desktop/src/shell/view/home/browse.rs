@@ -90,7 +90,7 @@ pub(crate) fn open(s: &mut App, tx: &mut Tx) {
 pub(crate) fn history(s: &mut App, key: &ServerKey, project: &model::Project, tx: &mut Tx) {
     let (restore_focus, restore_composer) = capture_restore(s, tx);
     let sessions = runtime::with_server(s, key, |s| {
-        let mut rows: Vec<_> = s.sessions.iter().filter(|i| i.archived.is_none() && i.parent.is_none() && s.project_for_session(i).is_some_and(|p| p.id == project.id)).collect();
+        let mut rows: Vec<_> = s.sessions.iter().filter(|i| !i.is_archived() && i.parent.is_none() && s.project_for_session(i).is_some_and(|p| p.id == project.id)).collect();
         rows.sort_by_key(|i| std::cmp::Reverse(s.recent_page.active_ms(i)));
         rows.into_iter().map(|i| (i.id.to_string(), title_of(i).to_owned())).collect()
     }).unwrap_or_default();
@@ -173,7 +173,7 @@ fn collect_items(s: &App) -> (Vec<BrowseItem>, usize) {
             let on_active = server == runtime::active(s);
             let is_archived = |id: &str| {
                 on_active
-                    && (s.session(id).is_some_and(|i| i.archived.is_some())
+                    && (s.session(id).is_some_and(|i| i.is_archived())
                         || s.inbox_archived().iter().any(|a| a.id == id))
             };
             for (id, title) in sessions.iter().filter(|(id, title)| !is_archived(id) && title.to_lowercase().contains(&query)) {
@@ -339,7 +339,7 @@ pub(crate) fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     let card = widgets::dialog_card(p, widgets::DialogKind::Form).label_static(t!("project.browse.title")).padding(16.0).gap(10.0)
         .modal_tx(true, close)
         .child(text(t!("project.browse.title")).font(UI_MED).color(p.text)).child(field).child(scroll);
-    widgets::sized_modal("browse-projects", p, widgets::DialogSize::Normal, widgets::Fit::Anchored, widgets::dialog_window(cx, *s.zoom), card)
+    widgets::sized_modal("browse-projects", p, widgets::DialogSize::Normal, widgets::Fit::Anchored, widgets::dialog_window(cx, s.effective_zoom()), card)
 }
 
 enum Start<'a> { Loading, Add, Reconnect, New(&'a model::Project) }
@@ -369,6 +369,12 @@ fn target(s: &App) -> Start<'_> {
         return Start::New(p);
     }
     if s.live() && !view.is_some_and(|v| v.loaded) { Start::Loading } else { Start::Add }
+}
+
+/// Whether `start` can open a session/picker now instead of no-oping on `Start::Loading`.
+#[cfg(windows)]
+pub(crate) fn can_start(s: &App) -> bool {
+    !matches!(target(s), Start::Loading)
 }
 
 pub(crate) fn start(s: &mut App, tx: &mut Tx) {

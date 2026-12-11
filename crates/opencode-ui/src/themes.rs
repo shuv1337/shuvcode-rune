@@ -3,12 +3,11 @@
 //! here paints what it paints there. The base, OpenCode, keeps `assets/theme.json` and
 //! takes only its code colours from there.
 //!
-//! shuv1337 fork: `assets/shuvcode-themes.json` adds the fork's own themes (S2Code Dark) in
-//! the same shape, kept out of `themes.json` so `tools/themes.ts` can regenerate that file
-//! from upstream without dropping them, and S2Code Dark is the default.
-//!
 //! The chosen theme is per thread, like Rune's blend mode: the view reads it through
 //! `palette::pal`, and tests on other threads keep the default.
+
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,16 +15,14 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{Map, Value};
 
+#[cfg(not(target_arch = "wasm32"))]
 const THEMES: &str = include_str!("../../../apps/desktop/assets/themes.json");
-// shuv1337 fork: the fork's own themes, laid over OpenCode's tokens like Desktop's.
+// shuv1337 fork: our default must be available even before the web catalog fetches.
 const FORK_THEMES: &str = include_str!("../../../apps/desktop/assets/shuvcode-themes.json");
 
-/// Desktop's id for its default theme: OpenCode, which every other lays its tokens over and the
-/// picker lists first.
+/// OpenCode's theme stays first in the picker and supplies overlay tokens.
 pub const BASE: &str = "oc-2";
-
-/// shuv1337 fork: the theme a new profile starts in, and an unknown saved id falls back to:
-/// S2Code Dark (`assets/shuvcode-themes.json`).
+/// shuv1337 fork: S2Code Dark is the fresh-profile and unknown-theme fallback.
 pub const DEFAULT: &str = "s2-dark";
 
 pub struct Info {
@@ -35,28 +32,130 @@ pub struct Info {
     tokens: Tokens,
 }
 
+type TokenMaps = [Map<String, Value>; 2];
+
+#[cfg(not(target_arch = "wasm32"))]
+type AssetJson = &'static str;
+
+#[cfg(target_arch = "wasm32")]
+enum AssetJson { Static(&'static str), Fetched { raw: Arc<str>, range: std::ops::Range<usize> } }
+
+fn asset_json_str(json: &AssetJson) -> &str {
+    #[cfg(not(target_arch = "wasm32"))]
+    { json }
+    #[cfg(target_arch = "wasm32")]
+    match json { AssetJson::Static(s) => s, AssetJson::Fetched { raw, range } => &raw[range.clone()] }
+}
+
 /// A theme's tokens for light and dark, laid over `assets/theme.json`'s.
 enum Tokens {
-    /// One of Desktop's: its object in `themes.json`, read when the theme is first painted or
-    /// compared. Reading every theme at start kept 1 MB that only the theme in use needs.
-    Asset { json: &'static str, read: OnceLock<[Map<String, Value>; 2]> },
+    /// One of Desktop's: its object in `themes.json`, parsed lazily when painted or compared and
+    /// releasable via [`prune_except`] so previewing themes never pins ~48 KiB maps permanently.
+    Asset { json: AssetJson, read: RwLock<Option<Arc<TokenMaps>>> },
+    /// Bundled non-default theme on `wasm32` before `themes.json` finishes loading.
+    #[cfg(target_arch = "wasm32")]
+    Pending,
     /// A registered theme's own.
-    Given([Map<String, Value>; 2]),
+    Given(TokenMaps),
+}
+
+fn scan_plain_json_str(s: &str) -> Option<(&str, &str)> {
+    let after_open = s.strip_prefix('"')?;
+    for (i, &b) in after_open.as_bytes().iter().enumerate() {
+        if b == b'\\' {
+            return None;
+        }
+        if b == b'"' {
+            return Some((&after_open[..i], &after_open[i + 1..]));
+        }
+    }
+    None
+}
+
+fn asset_token_str<'a>(json: &'a str, dark: bool, key: &str) -> Option<&'a str> {
+    let mode = if dark { "\"dark\"" } else { "\"light\"" };
+    let mut search = json;
+    let mut rest = loop {
+        let (_, after) = search.split_once(mode)?;
+        if let Some(after_colon) = after.trim_start().strip_prefix(':')
+            && let Some(after_brace) = after_colon.trim_start().strip_prefix('{')
+        {
+            break after_brace;
+        }
+        search = after;
+    };
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('}') {
+            return None;
+        }
+        let (k, after_k) = scan_plain_json_str(rest)?;
+        let after_colon = after_k.trim_start().strip_prefix(':')?.trim_start();
+        // Bail cleanly on nested `{`/`[`, non-string values, or `\` escapes instead of misparsing.
+        let (v, after_v) = scan_plain_json_str(after_colon)?;
+        if k == key {
+            return Some(v);
+        }
+        let Some(next) = after_v.trim_start().strip_prefix(',') else {
+            return None;
+        };
+        rest = next;
+    }
 }
 
 impl Info {
-    /// Looks up raw hex token `key` for `dark` mode (used for plugin theme swatches).
-    pub fn token(&self, dark: bool, key: &str) -> Option<&str> {
-        self.tokens()[usize::from(dark)].get(key).and_then(Value::as_str)
+    #[cfg(target_arch = "wasm32")]
+    fn is_pending(&self) -> bool {
+        matches!(self.tokens, Tokens::Pending)
     }
 
-    fn tokens(&self) -> &[Map<String, Value>; 2] {
+    /// Looks up raw hex token `key` for `dark` mode (used for plugin theme swatches).
+    pub fn token(&self, dark: bool, key: &str) -> Option<&str> {
         match &self.tokens {
-            Tokens::Given(tokens) => tokens,
-            Tokens::Asset { json, read } => read.get_or_init(|| {
-                let t: Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("themes.json: {}: {e}", self.id));
-                ["light", "dark"].map(|m| t[m].as_object().cloned().unwrap_or_default())
-            }),
+            Tokens::Given(tokens) => tokens[usize::from(dark)].get(key).and_then(Value::as_str),
+            Tokens::Asset { json, .. } => asset_token_str(asset_json_str(json), dark, key),
+            #[cfg(target_arch = "wasm32")]
+            Tokens::Pending => {
+                web::ensure_loaded();
+                None
+            }
+        }
+    }
+
+    fn with_tokens_opt<R>(&self, f: impl FnOnce(&TokenMaps) -> R) -> Option<R> {
+        match &self.tokens {
+            Tokens::Given(tokens) => Some(f(tokens)),
+            #[cfg(target_arch = "wasm32")]
+            Tokens::Pending => None,
+            Tokens::Asset { json, read } => {
+                ensure_rest_hook();
+                let cached = {
+                    let guard = read.read().unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().map(Arc::clone)
+                };
+                if let Some(tokens) = cached {
+                    return Some(f(&tokens));
+                }
+                let raw = asset_json_str(json);
+                #[cfg(not(target_arch = "wasm32"))]
+                let t: Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("themes.json: {}: {e}", self.id));
+                #[cfg(target_arch = "wasm32")]
+                let t: Value = serde_json::from_str(raw).ok()?;
+                let parsed = Arc::new(["light", "dark"].map(|m| t[m].as_object().cloned().unwrap_or_default()));
+                let (tokens, loser) = {
+                    let mut guard = read.write().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_ref() {
+                        Some(existing) => (Arc::clone(existing), Some(parsed)),
+                        None => {
+                            let out = Arc::clone(&parsed);
+                            *guard = Some(parsed);
+                            (out, None)
+                        }
+                    }
+                };
+                drop(loser);
+                Some(f(&tokens))
+            }
         }
     }
 }
@@ -68,42 +167,46 @@ struct Head {
     name: String,
 }
 
-/// Each theme's head in `src` (a `themes.json`-shaped list) with its element's own text, so one
-/// theme can be read alone later.
-fn heads(file: &str, src: &'static str) -> Vec<(Head, &'static str)> {
-    let mut rest = src.trim_start().strip_prefix('[').unwrap_or_else(|| panic!("{file}: not a list"));
-    let mut list: Vec<(Head, &'static str)> = Vec::new();
-    loop {
+static DESKTOP: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
+
+fn static_entries(src: &'static str) -> impl Iterator<Item = Arc<Info>> {
+    let mut rest = src.trim_start().strip_prefix('[').expect("theme catalog is not a list");
+    std::iter::from_fn(move || {
         rest = rest.trim_start().trim_start_matches(',').trim_start();
-        if rest.is_empty() || rest.starts_with(']') {
-            break;
+        if rest.starts_with(']') {
+            return None;
         }
         let mut one = serde_json::Deserializer::from_str(rest).into_iter::<Head>();
-        let head = match one.next() {
-            Some(Ok(head)) => head,
-            Some(Err(e)) => panic!("{file}: {e}"),
-            None => break,
-        };
+        let head = one.next().expect("theme catalog ended before ]").expect("invalid embedded theme");
         let (json, after) = rest.split_at(one.byte_offset());
-        list.push((head, json));
         rest = after;
-    }
-    list
+        #[cfg(target_arch = "wasm32")]
+        let json = AssetJson::Static(json);
+        Some(Arc::new(Info {
+            id: head.id,
+            name: head.name,
+            plugin_owned: false,
+            tokens: Tokens::Asset { json, read: RwLock::new(None) },
+        }))
+    })
 }
 
+fn picker_order(list: &mut [Arc<Info>]) {
+    list.sort_by(|a, b| (a.id != BASE, a.id.as_str()).cmp(&(b.id != BASE, b.id.as_str())));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn desktop() -> &'static [Arc<Info>] {
-    static ALL: OnceLock<Vec<Arc<Info>>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        let mut list = heads("themes.json", THEMES);
-        // shuv1337 fork: the fork's themes join Desktop's in id order.
-        list.extend(heads("shuvcode-themes.json", FORK_THEMES).into_iter().filter(|(f, _)| f.id != BASE));
-        list.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
-        let asset = |json| Tokens::Asset { json, read: OnceLock::new() };
-        let base = list.iter().find(|(h, _)| h.id == BASE).map_or_else(|| Tokens::Given(Default::default()), |(_, json)| asset(*json));
-        std::iter::once(Arc::new(Info { id: BASE.into(), name: "OpenCode".into(), plugin_owned: false, tokens: base }))
-            .chain(list.into_iter().filter(|(h, _)| h.id != BASE).map(|(h, json)| Arc::new(Info { id: h.id, name: h.name, plugin_owned: false, tokens: asset(json) })))
-            .collect()
+    DESKTOP.get_or_init(|| {
+        let mut list: Vec<_> = static_entries(THEMES).chain(static_entries(FORK_THEMES)).collect();
+        picker_order(&mut list);
+        list
     })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn desktop() -> &'static [Arc<Info>] {
+    DESKTOP.get_or_init(web::initial_desktop)
 }
 
 /// The list, Desktop's themes then the ones the host registered (reference-counted so replacing
@@ -113,8 +216,9 @@ static LIST: RwLock<Option<Arc<[Arc<Info>]>>> = RwLock::new(None);
 /// Every theme in Desktop's picker order (OpenCode, then the rest by id), then the host's own
 /// (system contrast and plugins, registered at run time).
 pub fn all() -> Arc<[Arc<Info>]> {
-    if let Some(list) = LIST.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return Arc::clone(list);
+    let cached = LIST.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
+    if let Some(list) = cached {
+        return list;
     }
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
     Arc::clone(guard.get_or_insert_with(|| Arc::from(desktop().to_vec().into_boxed_slice())))
@@ -123,8 +227,8 @@ pub fn all() -> Arc<[Arc<Info>]> {
 fn overlay_tokens(tokens: [Map<String, Value>; 2]) -> [Map<String, Value>; 2] {
     let [light, dark] = tokens;
     let over = |m: usize, own: Map<String, Value>| {
-        let mut full = desktop()[0].tokens()[m].clone();
-        full.extend(own.into_iter().filter(|(_, v)| v.as_str().and_then(rune::color::hex).is_some()));
+        let mut full = desktop()[0].with_tokens_opt(|base| base[m].clone()).unwrap_or_default();
+        full.extend(own.into_iter().filter(|(_, v)| v.as_str().filter(|s| s.is_ascii()).and_then(rune::color::hex).is_some()));
         full
     };
     [over(0, light), over(1, dark)]
@@ -142,7 +246,7 @@ pub fn register(id: &str, name: &str, tokens: [Map<String, Value>; 2]) {
         .map(|s| s.to_vec())
         .unwrap_or_else(|| desktop().to_vec());
     let at = list.iter().position(|t| t.id == id);
-    if at.is_some_and(|i| list[i].name == name && *list[i].tokens() == tokens) {
+    if at.is_some_and(|i| list[i].name == name && list[i].with_tokens_opt(|t| *t == tokens) == Some(true)) {
         return;
     }
     let info = Arc::new(Info { id: id.to_owned(), name: name.to_owned(), plugin_owned: false, tokens: Tokens::Given(tokens) });
@@ -162,35 +266,38 @@ pub type PluginThemeEntry = (String, String, [Map<String, Value>; 2]);
 /// Reconciles all plugin-owned themes against `entries`, adding/updating present themes and
 /// removing any whose plugin was disabled, unloaded, or withdrew its contribution. Moves
 /// [`generation`] only when the resolved set changes.
-pub fn sync_plugin_themes(entries: Vec<PluginThemeEntry>) {
+pub fn sync_plugin_themes(mut entries: Vec<PluginThemeEntry>) {
     if entries.is_empty() {
         let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_none_or(|list| !list.iter().any(|t| t.plugin_owned)) {
             return;
         }
     }
-    let resolved: Vec<PluginThemeEntry> = entries
-        .into_iter()
-        .map(|(id, name, tokens)| (id, name, overlay_tokens(tokens)))
-        .collect();
+    for (_, _, tokens) in &mut entries {
+        *tokens = overlay_tokens(std::mem::take(tokens));
+    }
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
-    let current: Vec<Arc<Info>> = guard
-        .as_ref()
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| desktop().to_vec());
-    let existing_plugins: Vec<&Arc<Info>> = current.iter().filter(|t| t.plugin_owned).collect();
-    let unchanged = existing_plugins.len() == resolved.len()
-        && existing_plugins
-            .iter()
-            .zip(resolved.iter())
-            .all(|(old, (id, name, toks))| old.id == *id && old.name == *name && *old.tokens() == *toks);
+    let slice: &[Arc<Info>] = match guard.as_deref() {
+        Some(s) => s,
+        None => desktop(),
+    };
+    let mut existing = slice.iter().filter(|t| t.plugin_owned);
+    let unchanged = entries.iter().all(|(id, name, toks)| {
+        existing
+            .next()
+            .is_some_and(|old| old.id == *id && old.name == *name && old.with_tokens_opt(|t| *t == *toks) == Some(true))
+    }) && existing.next().is_none();
     if unchanged {
         return;
     }
-    let mut next: Vec<Arc<Info>> = current.into_iter().filter(|t| !t.plugin_owned).collect();
-    for (id, name, toks) in resolved {
-        next.push(Arc::new(Info { id, name, plugin_owned: true, tokens: Tokens::Given(toks) }));
-    }
+    let non_plugin = slice.iter().filter(|t| !t.plugin_owned).count();
+    let mut next: Vec<Arc<Info>> = Vec::with_capacity(non_plugin + entries.len());
+    next.extend(slice.iter().filter(|t| !t.plugin_owned).cloned());
+    next.extend(
+        entries
+            .into_iter()
+            .map(|(id, name, toks)| Arc::new(Info { id, name, plugin_owned: true, tokens: Tokens::Given(toks) })),
+    );
     *guard = Some(Arc::from(next.into_boxed_slice()));
     GENERATION.fetch_add(1, Ordering::Release);
     drop(guard);
@@ -199,17 +306,20 @@ pub fn sync_plugin_themes(entries: Vec<PluginThemeEntry>) {
 
 /// Removes all plugin-owned themes contributed by `plugin_id` (keyed `"<plugin_id>:*"`).
 pub fn unregister_plugin(plugin_id: &str) {
-    let prefix = format!("{plugin_id}:");
+    let matches_plugin = |t: &Arc<Info>| {
+        t.plugin_owned
+            && t.id
+                .strip_prefix(plugin_id)
+                .is_some_and(|rest| rest.starts_with(':'))
+    };
     let mut guard = LIST.write().unwrap_or_else(|e| e.into_inner());
     let Some(current) = guard.as_ref() else { return };
-    if !current.iter().any(|t| t.plugin_owned && t.id.starts_with(&prefix)) {
+    let remove_count = current.iter().filter(|t| matches_plugin(t)).count();
+    if remove_count == 0 {
         return;
     }
-    let next: Vec<Arc<Info>> = current
-        .iter()
-        .filter(|t| !(t.plugin_owned && t.id.starts_with(&prefix)))
-        .cloned()
-        .collect();
+    let mut next: Vec<Arc<Info>> = Vec::with_capacity(current.len() - remove_count);
+    next.extend(current.iter().filter(|t| !matches_plugin(t)).cloned());
     *guard = Some(Arc::from(next.into_boxed_slice()));
     GENERATION.fetch_add(1, Ordering::Release);
     drop(guard);
@@ -224,27 +334,141 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// The index of `id` in [`all`], or [`DEFAULT`]'s for an unknown id (shuv1337 fork: S2Code
-/// Dark's rather than OpenCode's 0).
+/// Ensures Desktop's bundled theme catalog (`themes.json`) is loaded (no-op natively; kicks off
+/// one async fetch on `wasm32` and wakes the UI once parsed).
+pub fn load() {
+    #[cfg(target_arch = "wasm32")]
+    web::ensure_loaded();
+}
+
+/// Ensures Desktop's bundled theme catalog (`themes.json`) is loaded, retrying once if a prior
+/// `wasm32` fetch failed (called on explicit user navigation or non-default theme selection).
+pub fn retry_load() {
+    #[cfg(target_arch = "wasm32")]
+    web::retry_load();
+}
+
+/// Registers the window waker fired on `wasm32` when the lazy `themes.json` fetch completes.
+#[cfg(target_arch = "wasm32")]
+pub fn register_waker(waker: rune::Waker) { web::register_waker(waker); }
+
+fn default_index() -> usize {
+    static INDEX: OnceLock<usize> = OnceLock::new();
+    *INDEX.get_or_init(|| desktop().iter().position(|t| t.id == DEFAULT).expect("missing fork default"))
+}
+
+/// The index of `id` in [`all`], or S2Code Dark's for an unknown id.
 pub fn index(id: &str) -> usize {
-    let all = all();
-    all.iter().position(|t| t.id == id).or_else(|| all.iter().position(|t| t.id == DEFAULT)).unwrap_or(0)
+    if id.is_empty() || id == DEFAULT { return default_index(); }
+    let list = all();
+    let found = list.iter().position(|t| t.id == id);
+    #[cfg(target_arch = "wasm32")]
+    match found {
+        Some(i) if list[i].is_pending() => web::ensure_loaded(),
+        None if !id.contains(':') => web::ensure_loaded(),
+        _ => {}
+    }
+    found.unwrap_or_else(default_index)
 }
 
 thread_local! {
-    static ACTIVE: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE: Cell<Option<usize>> = const { Cell::new(None) };
+    static REST_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn ensure_rest_hook() {
+    REST_HOOK.with(|flag| {
+        if !flag.get() {
+            flag.set(true);
+            rune::register_thread_rest_hook(rest_prune_inactive);
+        }
+    });
+}
+
+fn rest_prune_inactive() {
+    prune_except_active();
+    crate::palette::prune_inactive_on_rest();
+}
+
+/// Releases cached parsed JSON token maps for every bundled theme except `active_theme_id`
+/// (re-parsed lazily if that theme is previewed or selected again).
+pub fn prune_except(active_theme_id: &str) {
+    let mut dropped: Vec<Arc<TokenMaps>> = Vec::new();
+    let mut release = |info: &Arc<Info>| {
+        if info.id == active_theme_id {
+            return;
+        }
+        if let Tokens::Asset { read, .. } = &info.tokens {
+            let has_cached = {
+                let guard = read.read().unwrap_or_else(|e| e.into_inner());
+                guard.is_some()
+            };
+            if has_cached {
+                let taken = {
+                    let mut guard = read.write().unwrap_or_else(|e| e.into_inner());
+                    guard.take()
+                };
+                if let Some(maps) = taken {
+                    dropped.push(maps);
+                }
+            }
+        }
+    };
+    if let Some(all) = DESKTOP.get() {
+        for info in all {
+            release(info);
+        }
+    }
+    let list = {
+        let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(Arc::clone)
+    };
+    if let Some(list) = list {
+        for info in list.iter() {
+            release(info);
+        }
+    }
+    drop(dropped);
+}
+
+/// Releases cached parsed JSON token maps for all bundled themes except this thread's active theme.
+pub(crate) fn prune_except_active() {
+    let idx = ACTIVE.with(Cell::get).unwrap_or_else(default_index);
+    let list = {
+        let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(Arc::clone)
+    };
+    let active_id = match list.as_deref() {
+        Some(s) => s.get(idx).map_or(DEFAULT, |t| t.id.as_str()),
+        None => match DESKTOP.get() {
+            Some(desktop_list) => desktop_list.get(idx).map_or(DEFAULT, |t| t.id.as_str()),
+            None => return,
+        },
+    };
+    prune_except(active_id);
 }
 
 /// The theme `palette::pal` paints with on this thread, as an index into [`all`].
-/// Falls back to [`DEFAULT`] if removing a plugin theme leaves the index out of range,
-/// as on Desktop (`packages/ui/src/theme/machine.ts`), using the fork's default.
+/// Falls back to S2Code Dark if no theme is selected or the active index is out of range.
 pub fn active() -> usize {
-    let idx = ACTIVE.with(Cell::get);
-    if idx < all().len() { idx } else { index(DEFAULT) }
+    match ACTIVE.with(Cell::get) {
+        Some(0) => 0,
+        Some(idx) if idx < all().len() => idx,
+        _ => default_index(),
+    }
 }
 
 pub fn set_active(id: &str) {
-    ACTIVE.with(|a| a.set(index(id)));
+    let next = index(id);
+    #[cfg(not(target_arch = "wasm32"))]
+    ACTIVE.with(|a| a.set(Some(next)));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let prev = ACTIVE.with(|a| a.replace(Some(next)));
+        if Some(next) != prev && all().get(next).is_some_and(Info::is_pending) {
+            web::retry_load();
+        }
+    }
 }
 
 thread_local! {
@@ -261,17 +485,25 @@ pub fn set_raised_contrast(on: bool) {
     RAISED.with(|r| r.set(on));
 }
 
-/// `base` (OpenCode's theme JSON) with theme `i`'s tokens laid over both modes (OpenCode's
+/// `base` (the default theme's JSON) with theme `i`'s tokens laid over both modes (the default's
 /// are its code colours alone), or None when `base` has no modes to lay them over.
 pub fn json(i: usize, base: &str) -> Option<String> {
     let list = all();
     let t = list.get(i)?;
+    #[cfg(target_arch = "wasm32")]
+    if t.is_pending() {
+        web::ensure_loaded();
+        return None;
+    }
     let mut v: Value = serde_json::from_str(base).ok()?;
     v["name"] = Value::String(t.name.clone());
-    for (m, tokens) in ["light", "dark"].into_iter().zip(t.tokens()) {
-        let map = v[m].as_object_mut()?;
-        map.extend(tokens.iter().map(|(k, val)| (k.clone(), val.clone())));
-    }
+    t.with_tokens_opt(|toks| {
+        for (m, tokens) in ["light", "dark"].into_iter().zip(toks) {
+            let map = v[m].as_object_mut()?;
+            map.extend(tokens.iter().map(|(k, val)| (k.clone(), val.clone())));
+        }
+        Some(())
+    })??;
     Some(v.to_string())
 }
 
@@ -296,10 +528,10 @@ pub fn contrast(c: &rune::SystemContrast) -> &'static str {
     let src = json(0, crate::palette::THEME).unwrap_or_else(|| crate::palette::THEME.to_owned());
     let base: Value = serde_json::from_str(&src).unwrap_or_default();
     let mut names: Vec<String> = ["light", "dark", "palette"].iter().filter_map(|k| base[*k].as_object()).flat_map(|m| m.keys().cloned()).collect();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     let mode = |dark: bool| -> Map<String, Value> {
-        let Ok(t) = rune::Theme::from_json(&src, dark) else { return Map::new() };
+        let Ok(t) = crate::palette::parse_theme_json(&src, dark) else { return Map::new() };
         let (bg, fg) = (t.try_color("background-bg-base").unwrap_or(c.window), t.try_color("text-text-base").unwrap_or(c.text));
         names.iter().filter_map(|n| t.try_color(n).map(|col| (n.clone(), Value::String(forced(n, col, bg, fg, c).hex())))).collect()
     };
@@ -324,4 +556,112 @@ fn forced(name: &str, col: rune::Color, bg: rune::Color, fg: rune::Color, c: &ru
     };
     // Borders draw solid: a contrast theme's lines are what separates its surfaces.
     rune::Color { a: if name.starts_with("border") { 1.0 } else { col.a }, ..pick }
+}
+
+fn token_map_bytes(map: &Map<String, Value>) -> usize {
+    let mut total = map.len().saturating_mul(size_of::<(String, Value)>());
+    for (k, v) in map {
+        total = total
+            .saturating_add(k.capacity())
+            .saturating_add(opencode_kit::json::value_heap_bytes(v));
+    }
+    total
+}
+
+fn info_bytes(info: &Arc<Info>, seen: &mut std::collections::HashSet<usize>) -> usize {
+    if !seen.insert(Arc::as_ptr(info).addr()) {
+        return 0;
+    }
+    let tokens = match &info.tokens {
+        Tokens::Asset { read, .. } => read
+            .try_read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|maps| token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1])))
+            })
+            .unwrap_or(0),
+        #[cfg(target_arch = "wasm32")]
+        Tokens::Pending => 0,
+        Tokens::Given(maps) => token_map_bytes(&maps[0]).saturating_add(token_map_bytes(&maps[1])),
+    };
+    size_of::<Info>()
+        .saturating_add(info.id.capacity())
+        .saturating_add(info.name.capacity())
+        .saturating_add(tokens)
+}
+
+/// Approximate heap bytes retained by parsed theme tables and cached palettes/kits.
+/// Read-only and lock-safe: never parses uninitialized theme entries.
+pub fn estimated_bytes() -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    #[cfg(target_arch = "wasm32")]
+    { total = total.saturating_add(web::raw_bytes()); }
+    if let Some(all) = DESKTOP.get() {
+        total = total.saturating_add(all.capacity().saturating_mul(size_of::<Arc<Info>>()));
+        for info in all {
+            total = total.saturating_add(info_bytes(info, &mut seen));
+        }
+    }
+    {
+        let guard = LIST.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.as_ref() {
+            total = total.saturating_add(list.len().saturating_mul(size_of::<Arc<Info>>()));
+            for info in list.iter() {
+                total = total.saturating_add(info_bytes(info, &mut seen));
+            }
+        }
+    }
+    total.saturating_add(palette_cache_bytes())
+}
+
+fn palette_cache_bytes() -> usize {
+    use crate::palette::{DEFAULT_KITS, KITS, KitKey, PALS, Pal, PalKey, THEMED, THEMES, ThemeKey};
+    use rune::Theme;
+    use rune_kit::Kit;
+
+    let mut total = PALS
+        .iter()
+        .flatten()
+        .flatten()
+        .flatten()
+        .filter(|s| s.get().is_some())
+        .count()
+        .saturating_mul(size_of::<Pal>())
+        .saturating_add(
+            DEFAULT_KITS
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|s| s.get().is_some())
+                .count()
+                .saturating_mul(size_of::<Kit>()),
+        );
+    if let Some(lock) = THEMED.get() {
+        let m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        total = total
+            .saturating_add(m.capacity().saturating_mul(size_of::<PalKey>() + size_of::<Arc<Pal>>() + 1))
+            .saturating_add(m.len().saturating_mul(size_of::<Pal>()));
+    }
+    if let Some(lock) = KITS.get() {
+        let m = lock.lock().unwrap_or_else(|e| e.into_inner());
+        total = total
+            .saturating_add(m.capacity().saturating_mul(size_of::<KitKey>() + size_of::<Arc<Kit>>() + 1))
+            .saturating_add(m.len().saturating_mul(size_of::<Kit>()));
+    }
+    // `rune::Theme` keeps its `colors` / `numbers` maps private; ~16 KiB approximates the ~230
+    // parsed tokens in `assets/theme.json` per cached thread-local `Theme`.
+    const THEME_MAPS_ESTIMATE: usize = 16 * 1024;
+    THEMES
+        .with(|c| {
+            c.try_borrow().map_or(0, |g| {
+                g.1.capacity()
+                    .saturating_mul(size_of::<ThemeKey>() + size_of::<Theme>() + 1)
+                    .saturating_add(
+                        g.1.values()
+                            .fold(0usize, |a, t| a.saturating_add(t.name.capacity()).saturating_add(THEME_MAPS_ESTIMATE)),
+                    )
+            })
+        })
+        .saturating_add(total)
 }

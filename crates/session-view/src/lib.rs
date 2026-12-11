@@ -14,7 +14,6 @@ pub use opencode_ui::keymap::base as keymap;
 pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, portal, roll, scroller, sheet, themes};
 
 pub mod activity;
-pub mod agent_start;
 pub mod arrivals;
 pub mod compaction;
 pub mod composer;
@@ -53,6 +52,7 @@ pub mod turn_errors;
 pub mod turns;
 pub mod usage;
 pub use timeline::user_markdown;
+pub use tools::fallback::ScriptFileFallback;
 
 /// Trims UI-thread timeline and tool TLS caches to active session(s) (`keep_sessions`), shrinking
 /// map/buffer capacities while keeping active sessions warm for 0 ms resume.
@@ -60,6 +60,24 @@ pub use timeline::user_markdown;
 pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
     timeline::rest_trim(keep_sessions, full_rest);
     tools::rest_trim(keep_sessions, full_rest);
+}
+
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches and execute-code
+/// `VIEWABLE` sets against all open/kept sessions (preserving 0 ms tab switches and keeping
+/// visible active tool diffs warm; tool byte LRUs trim on 5-minute maintenance and full rest).
+pub fn trim_caches_active(keep_sessions: &[&str]) {
+    timeline::retain_sessions(keep_sessions);
+    tools::plain::retain_viewable_sessions(keep_sessions);
+}
+
+/// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code
+/// TLS caches (`projection`, `turn_cache`, `group_hash`, `stamp_cache`, `turn_of`, `VIEWABLE`).
+pub fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    timeline::forget_sessions(session_ids);
+    tools::plain::forget_viewable_sessions(session_ids);
 }
 pub mod user_parts;
 pub mod user_quotes;
@@ -326,14 +344,18 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_link_menu(&mut self, _url: &str, _press: rune::PointerPress, _tx: &mut Tx) -> bool { false }
     /// Settings › Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
     fn transcript_media(&self) -> bool { false }
-    fn reply_video_source(&self, _url: &str) -> Option<String> { None }
-    fn load_reply_video(&mut self, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
+    fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
     /// Lexical pre-check for a video or audio file named in reply inline code (zero disk/network I/O).
-    fn reply_media_source(&self, _path: &str, _folder: Option<&str>, _lookup: bool) -> Option<String> { None }
+    fn reply_media_source(&self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool) -> Option<String> { None }
     /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
-    fn load_reply_media(&mut self, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
+    fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
 
     fn open_link(&mut self, _url: &str, _tx: &mut Tx) {}
+    /// Opens a validated external URL in the user's browser (`platform.openExternal`, `<a target="_blank">`).
+    fn open_external(&mut self, url: &str, tx: &mut Tx) {
+        self.open_link(url, tx);
+    }
     /// A right-click in the timeline on `at`: a message, an image, or an image in a message.
     /// By default an image gets its own items (`images::menu`) and a message nothing.
     fn context_menu(&mut self, at: images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
@@ -370,11 +392,11 @@ pub trait TimelineHost: Sized + 'static {
     /// The inline code in finished reply `body` that names a file the host found, mapped to an
     /// optional hover tooltip shown when the resolved target differs from what was written
     /// (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
-    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+    fn code_links(&self, _session: &str, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         None
     }
     /// Changes whenever a [`TimelineHost::code_links`] answer may have, so rows with code build again.
-    fn code_links_version(&self) -> u64 {
+    fn code_links_version(&self, _session: &str) -> u64 {
         0
     }
     /// A reply's Markdown as the host wants it drawn, e.g. its own ids made links; `None` draws
@@ -594,6 +616,33 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Loads that diff again after a failure.
     fn retry_turn_diff(&mut self, _session: &str, _from: &str) {}
+    /// Fallback content for a script file change that arrived without an inline `patch`.
+    /// When `request_load` is true (the row is expanded) and the file is not yet loaded, the host
+    /// may queue an async read and return [`ScriptFileFallback::Loading`].
+    fn script_file_fallback(
+        &self,
+        _session: &str,
+        _msg: &str,
+        _path: &str,
+        _request_load: bool,
+    ) -> ScriptFileFallback<'_> {
+        ScriptFileFallback::Unloaded
+    }
+    /// Monotonic version bumped whenever a script fallback file starts, finishes loading, or
+    /// changes state in `session`, invalidating open fallback rows without idle repaint churn.
+    fn script_file_version(&self, _session: &str) -> u64 {
+        0
+    }
+    /// Starts (or retries) an asynchronous read of `path` for `session`.
+    fn load_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Releases any script-fallback cache pin held for `path` when its row collapses.
+    fn unpin_script_file(&mut self, _session: &str, _path: &str) {}
+    /// Whether [`Self::open_script_file`] can open a script-changed file in the host's file viewer.
+    fn can_open_script_file(&self) -> bool {
+        false
+    }
+    /// Opens `path` (workspace-relative or absolute) in the host's file viewer.
+    fn open_script_file(&mut self, _session: &str, _path: &str, _tx: &mut Tx) {}
     /// The key of the pane the timeline scrolls in, header and composer included: Desktop's
     /// timeline viewport runs under both, and Jump to latest shows past its height from the end.
     /// Rune measures it as the timeline scrolls, so no view reads it. None: the timeline's own.
@@ -603,6 +652,12 @@ pub trait TimelineHost: Sized + 'static {
     /// Settings › Preferences › Background activity: where the pills over the composer sit.
     fn lane_align(&self) -> jump::Align {
         jump::Align::Start
+    }
+    /// Whether a raised composer-surface card (`Pal::ring_out(p.bg_base)` + `p.raised`) sits
+    /// directly below `timeline-area`'s bottom edge, so `JumpStyle::ComposerTab` can dock flush
+    /// onto its top rim; `false` falls back to a self-contained closed capsule.
+    fn composer_rim_card(&self) -> bool {
+        false
     }
     /// Settings › Preferences › Timeline width: the column the timeline draws at.
     fn content_width(&self) -> f32 {
@@ -694,6 +749,7 @@ pub fn poll_math<S: TimelineHost>(s: &S) -> bool {
 /// All ⌥⇧⌘K knob groups owned by `session-view`.
 pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TIMELINE_GROUP,
+    jump::GROUP,
     knobs::TILES,
     knobs::TABLES,
     disclosure::GROUP,

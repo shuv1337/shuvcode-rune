@@ -341,11 +341,6 @@ fn locale_snapshot(ctx: &mut HostCtx<'_>) -> JsResult<TypedVal<spec::LocaleInfo>
     })
 }
 
-/// The interface language as a `LocaleInfo`: built and frozen once per language, then reused.
-pub fn locale_value(ctx: &mut HostCtx<'_>) -> JsResult<Val> {
-    locale_snapshot(ctx).map(TypedVal::into_val)
-}
-
 pub fn direction() -> spec::TextDirection {
     let l = opencode_i18n::locale();
     if l.rtl() || RTL.contains(&l.id()) {
@@ -412,12 +407,22 @@ fn translate(ctx: &mut HostCtx<'_>, catalogs: &Catalogs, key: &str, args: Option
     let host_plural = |n: f64| {
         opencode_i18n::lookup_plural(key, n.abs().round() as u64).map(str::to_owned)
     };
+    let own_plural = |n: f64| {
+        let lang_cat = category(n).as_str();
+        catalogs
+            .get(lang, &format!("{key}.{lang_cat}"))
+            .or_else(|| catalogs.get(lang, &format!("{key}.other")))
+            .map(|s| s.into_owned())
+            .or_else(|| {
+                let en_cat = if n.abs().round() as u64 == 1 { "one" } else { "other" };
+                catalogs
+                    .get("en", &format!("{key}.{en_cat}"))
+                    .or_else(|| catalogs.get("en", &format!("{key}.other")))
+                    .map(english)
+            })
+    };
     let text = count
-        .and_then(|n| {
-            own(&format!("{key}.{}", category(n).as_str()))
-                .or_else(|| own(&format!("{key}.other")))
-                .or_else(|| host_plural(n))
-        })
+        .and_then(|n| own_plural(n).or_else(|| host_plural(n)))
         .or_else(|| own(key))
         .or_else(|| opencode_i18n::lookup(key).map(str::to_owned))
         .unwrap_or_else(|| key.to_owned());
@@ -505,11 +510,7 @@ fn compact(v: f64) -> String {
         k += 1;
         r = scaled(v, -3 * k as i32);
     }
-    let digits = if r >= 10_000 {
-        opencode_i18n::integer(r as i64)
-    } else {
-        r.to_string()
-    };
+    let digits = opencode_i18n::integer(r.min(i64::MAX as u128) as i64);
     format!("{sign}{digits}{}", UNITS[k])
 }
 
@@ -528,18 +529,9 @@ fn currency(v: f64, code: &str, fraction: u8, locale_pattern: bool) -> String {
         other => other,
     };
     let sign = if v < 0.0 { "-" } else { "" };
-    let scale = 10u128.pow(u32::from(fraction));
-    let units = scaled(v.abs(), i32::from(fraction));
-    let digits = opencode_i18n::integer((units / scale) as i64);
-    if fraction == 0 {
-        return format!("{sign}{symbol}{digits}");
-    }
-    let point = opencode_i18n::decimal(0.5, 1).chars().nth(1).unwrap_or('.');
-    format!(
-        "{sign}{symbol}{digits}{point}{:0width$}",
-        units % scale,
-        width = usize::from(fraction)
-    )
+    let mag = if v.is_finite() { v.abs() } else { 0.0 };
+    let body = opencode_i18n::fraction_digits(mag, fraction, fraction);
+    format!("{sign}{symbol}{body}")
 }
 
 fn scaled(v: f64, fraction: i32) -> u128 {

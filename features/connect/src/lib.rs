@@ -28,10 +28,11 @@ use opencode_kit::model::Model;
 use opencode_kit::servers::ServerKey;
 
 pub use catalog::{
-    CatalogRead, Catalogs, ProviderInfo, SyncAfter, integration_of, integrations, invalidate_catalogs,
+    CatalogRead, Catalogs, ProviderInfo, ProviderModelsRead, SyncAfter, apply_provider_models,
+    fetch_provider_models, integration_of, integrations, invalidate_catalogs,
     on_credential_or_integration_updated, provider_infos, seed_catalogs, sync_catalogs,
 };
-pub use picker_reads::{PickerList, PickerRead, PickerReads};
+pub use picker_reads::{PickerList, PickerRead, PickerReads, SyncActiveStamp};
 pub use run::{ConnectJob, ConnectReply, ConnectRequest, apply_reply, execute_request};
 
 use dialog::{Accounts, Dialog, Event, Provider, Step};
@@ -207,9 +208,19 @@ impl Modal {
     }
 }
 
+/// One-shot override skipping project-navigation's automatic tab restore after an explicit remote
+/// Home landing from Connect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HomeRestore {
+    #[default]
+    Normal,
+    SkipOnce,
+}
+
 #[derive(Default)]
 pub struct Connect {
     pub modal: Modal,
+    home_restore: std::cell::Cell<HomeRestore>,
 }
 
 impl Connect {
@@ -269,6 +280,16 @@ impl Connect {
         }
     }
 
+    /// Arms a one-shot skip of project-navigation's automatic tab restore on the next Home landing.
+    pub fn skip_next_home_restore(&self) {
+        self.home_restore.set(HomeRestore::SkipOnce);
+    }
+
+    /// Consumes the one-shot Home landing tab-restore skip if armed.
+    pub fn take_skip_home_restore(&self) -> bool {
+        self.home_restore.replace(HomeRestore::Normal) == HomeRestore::SkipOnce
+    }
+
     pub(crate) fn search_mut(&mut self) -> Option<&mut TextEdit> {
         self.dialog_mut().map(|o| &mut o.search)
     }
@@ -307,6 +328,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
         let dir = self.active_directory();
         (!dir.is_empty()).then_some(dir)
     }
+    /// Borrowed variant of [`Self::agent_directory`] avoiding per-frame `String` allocations on
+    /// hosts that can borrow directly from state.
+    fn agent_directory_ref(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.agent_directory().map(std::borrow::Cow::Owned)
+    }
     /// Whether the active live server has finished initial connect so location-scoped reads may run.
     fn server_connected(&self) -> bool {
         self.is_live()
@@ -322,6 +348,11 @@ pub trait ConnectHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback + 
     /// Stable window identifier passed as Console OAuth `return_window`, or empty if none.
     fn window_id(&self) -> &str {
         ""
+    }
+    /// Whether this build handles the production `opencode://` URL scheme so Console OAuth may
+    /// append `client_id=opencode-desktop&return_window=<id>`. False on dev/beta/local/wasm32.
+    fn console_desktop_return(&self) -> bool {
+        false
     }
 
     /// Whether this window may mutate server state (defaults to [`opencode_kernel::AppEnv::is_live`]).
@@ -600,7 +631,7 @@ pub fn catalogs_changed(host: &mut dyn ConnectHost, tx: &mut Tx) {
 pub fn connection_models(host: &dyn ConnectHost, id: &str) -> Vec<Model> {
     let infos = catalog::provider_infos(host, connect_dir(host)).unwrap_or_default();
     let of = |provider: &str| provider == id || infos.iter().any(|p| p.id == provider && p.integration.as_deref() == Some(id));
-    host.models().iter().filter(|m| of(&m.provider)).cloned().collect()
+    host.models().iter().filter(|m| of(m.provider())).cloned().collect()
 }
 
 /// Whether the connection offers any models to pick from (`controller.ts:hasModels`).

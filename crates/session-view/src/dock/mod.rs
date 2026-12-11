@@ -27,6 +27,13 @@ pub trait DockHost: ComposerHost {
     fn dock_mut(&mut self) -> &mut Dock;
     /// The open requests in session `id`'s family (a subagent's show on its root).
     fn dock_pending(&self, id: &str) -> Vec<Pending>;
+    /// O(1) stamp covering pending requests for `id` and session lineage affecting them.
+    /// Returning `Some(stamp)` lets `permission::sync` skip `dock_pending(id)` on settled frames
+    /// when `(active_session, stamp, auto_accept)` is unchanged. Defaults to `None` so external
+    /// embedders without a versioned stamp always reconcile directly.
+    fn dock_pending_stamp(&self, _id: &str) -> Option<u64> {
+        None
+    }
     /// Session `id`'s parent, when it's a subagent.
     fn dock_parent(&self, id: &str) -> Option<String>;
     /// Display label for session `id` (title, else agent name), shown on the permission dock when
@@ -34,8 +41,8 @@ pub trait DockHost: ComposerHost {
     fn dock_session_label(&self, _id: &str) -> Option<String> {
         None
     }
-    /// Whether permissions are answered without asking.
-    fn dock_auto_accept(&self) -> bool {
+    /// Whether permissions for `session` are answered without asking.
+    fn dock_auto_accept(&self, _session: &str) -> bool {
         false
     }
     /// Whether questions answer from the composer (Desktop's Settings › Experimental ›

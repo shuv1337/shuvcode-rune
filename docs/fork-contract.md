@@ -14,7 +14,7 @@ change and upstream merge.
 | --- | --- |
 | Upstream repository | `https://github.com/anomalyco/opencode-rune` (`upstream/dev`) |
 | Upstream base at fork | `99459a2c` (`Upstream ledger round 133: official to 8ec08f4913 (#1339)`) |
-| Last synced upstream commit | `e38782c48b` (`fix(activity): show downstream model-maker icons and open background scripts (#3088)`) |
+| Last synced upstream commit | `eaf9fdd13` (`perf(web,ui,settings): lazy-fetch themes.json and About assets on wasm32 (#3675)`) |
 | Fork repository | `https://github.com/shuv1337/shuvcode-rune` (`origin/dev`) |
 | Default branch | `dev` |
 | License | MIT (`LICENSE`, `THIRD_PARTY_NOTICES.md`) |
@@ -107,7 +107,7 @@ comments so every `upstream/dev` merge is predictable:
 1. **Never install or start a local OpenCode server** (`ae901e7d`):
    - `apps/desktop/src/workspace/servers/sidecar/mod.rs`: `sidecar::managed()`
      always returns `false`.
-   - `apps/desktop/scripts/package-linux.sh` and
+   - `apps/desktop/scripts/build-app.sh`, `apps/desktop/scripts/package-linux.sh`, and
      `apps/installer/scripts/package.ps1`: `OPENCODE_RUNE_BUNDLE_CLI` defaults
      to `0`.
 2. **Discover local `shuvcode` service first, including Tailscale addresses**
@@ -136,8 +136,9 @@ comments so every `upstream/dev` merge is predictable:
      indigo tints. Its light appearance is OpenCode's own.
    - `crates/opencode-ui/src/themes.rs`: `BASE` (`oc-2`, OpenCode) stays the
      theme every other lays its tokens over and the picker lists first;
-     `DEFAULT` is `s2-dark`, the theme a new profile starts in and an unknown
-     saved id falls back to. Every built-in theme stays in the picker.
+      `DEFAULT` is `s2-dark`, the theme a new profile starts in and an unknown
+      saved id falls back to. Both are available before the web catalog fetch,
+      and every built-in theme stays in the picker.
 6. **Home's All hosts list**:
    - `apps/desktop/src/shell/view/home/all_hosts.rs`: once Home lists more than one server, an
      `All hosts` row heads the projects column. Chosen,
@@ -157,16 +158,17 @@ comments so every `upstream/dev` merge is predictable:
    - `crates/session-view/src/pickers/tier_speeds.rs` infers speed metadata
      for recognized tier suffixes when the same provider lists the base and
      the payload corroborates the tier with `body.service_tier` or `modelID`.
-     `pickers/mod.rs` declares the fork module and `pickers/shared.rs` calls
+      `pickers/mod.rs` declares the fork module and `pickers/shared/accumulate.rs` calls
      it after reading explicit speeds, which take precedence. Tier models
      fold under the base and remain selectable for sending.
-   - `features/connect/src/list_intern.rs` retains explicit speed metadata
-     and the two corroborating fields when compacting the model catalog.
+   - `features/connect/src/list_intern/model.rs` and `picker_reads/wire/catalogs.rs`
+     retain explicit speed metadata and the two corroborating fields when
+     compacting both parsed and streamed model catalogs.
    - `crates/session-view/src/pickers/view.rs` exposes a Standard speed trigger
      like the Default effort trigger so the composer can open the Speed menu
      before a speed is selected; `pickers/host.rs` labels the menu's speeds
      as the trigger does ("Standard", "Fast", "Ultrafast").
-   - `apps/desktop/src/shell/view/composer.rs` budgets the speed button in the
+   - `apps/desktop/src/shell/view/composer/toolbar.rs` budgets the speed button in the
      toolbar's fold widths (`folds`' `[effort, speed]`): a chosen speed always
      shows, Standard only where it fits, as Default effort.
    - `tier_speeds::show_bases` keeps a base model shown whenever one of its

@@ -40,7 +40,7 @@ pub fn prepare(host: &dyn FilesHost) {
         if sc.dir == dir && sc.home == home && same_files {
             return;
         }
-        let bare = known.map(|f| f.iter().filter(|f| is_bare_word(f)).map(str::to_owned).collect());
+        let bare = known.map(|f| f.direct_children("").filter(|f| is_bare_word(f)).map(str::to_owned).collect());
         let version = sc.version.wrapping_add(1);
         *sc = Scope { dir, home: home.into_owned(), known_files: known.map(Arc::downgrade), bare, version };
     });
@@ -71,7 +71,7 @@ pub fn label(href: &str, base: &str, dir: &str, home: &str, bare: Option<&[Strin
                 (None, Some(h)) => format!("#{h}"),
                 (None, None) => String::new(),
             };
-            format!("{path}{at}")
+            [path.as_str(), at.as_str()].concat()
         }
         Link::Outside { path } if path != home => opencode_kit::path::tilde(&path, home),
         Link::Outside { path } => path,

@@ -181,7 +181,11 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         Page::Appearance => {
             let fields = appearance::Fields::from(host.settings());
             host.settings_pages_mut().fonts = fields;
+            #[cfg(target_arch = "wasm32")]
+            opencode_ui::themes::retry_load();
         }
+        #[cfg(target_arch = "wasm32")]
+        Page::About => about::request_brush_on_open(host.waker()),
         Page::Servers => servers::load(host),
         Page::Worktrees => {
             host.settings_pages_mut().worktrees.filter = worktrees::Filter::All;
@@ -212,6 +216,11 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         about::close_notices(host);
     }
     host.settings_pages_mut().page = page;
+    // Wake plugins contributing to the newly selected page synchronously so Frame N renders the
+    // page (and any search reveal target) immediately without dropping `Tx::scroll_center`.
+    if host.settings_open() {
+        host.wake_settings_plugins();
+    }
 }
 
 /// Navigates to `page` inside Settings, scrolling to top and starting the About scramble when appropriate.
@@ -341,6 +350,19 @@ pub fn select_some<H: SettingsHost + PopupHost + 'static>(
     select_with_highlight(s, p, key, label, options, current, pick, None)
 }
 
+/// [`select`] with a capturing callback (e.g. bound to a specific server key).
+pub(crate) fn select_cb<H: SettingsHost + PopupHost + 'static>(
+    s: &H,
+    p: &Pal,
+    key: &str,
+    label: &str,
+    options: Vec<(String, String)>,
+    current: &str,
+    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Clone + 'static,
+) -> El {
+    select_with_highlight(s, p, key, label, options.into_iter().map(|(id, title)| (id, title, true)).collect(), current, pick, None)
+}
+
 pub(crate) fn select_choice<H: SettingsHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
@@ -361,7 +383,7 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
     label: &str,
     options: Vec<(String, String, bool)>,
     current: &str,
-    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Copy + 'static,
+    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Clone + 'static,
     highlight: Option<fn(&mut dyn SettingsHost, &str)>,
 ) -> El {
     let shown = options.iter().find(|(id, _, _)| id == current).map_or_else(String::new, |(_, l, _)| l.clone());
@@ -377,6 +399,7 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
         .trigger(&kit(p))
         .menu_button(anchor_key, move |s: &mut H, tx: &mut Tx| {
             let menu = Menu::picker_some(label.clone(), options.clone(), &current).gap(6.0);
+            let pick = pick.clone();
             popup::open(s, menu, anchor.clone(), tx, move |s: &mut H, picked, tx| {
                 if let Some(id) = picked {
                     tx.instant();
@@ -508,16 +531,7 @@ pub fn text_field<H: SettingsHost + 'static>(
     field: fn(&mut State) -> &mut TextEdit,
     change: fn(&mut dyn SettingsHost, &mut Tx),
 ) -> El {
-    TextInput::new(edit)
-        .placeholder(placeholder.to_owned())
-        .label(label.to_owned())
-        .width(if crate::rows_wrap() { None } else { Some(220.0) })
-        .text_style(style)
-        .height(28.0)
-        .on_edit(move |s: &mut H| field(s.settings_pages_mut()))
-        .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx))
-        .build(&kit(p))
-        .key(key.to_owned())
+    text_field_inner::<H>(p, key, label, placeholder, edit, style, field, change, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -532,18 +546,37 @@ pub fn text_field_with_commit<H: SettingsHost + 'static>(
     change: fn(&mut dyn SettingsHost, &mut Tx),
     commit: fn(&mut dyn SettingsHost, &mut Tx),
 ) -> El {
-    TextInput::new(edit)
+    text_field_inner::<H>(p, key, label, placeholder, edit, style, field, change, Some(commit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_field_inner<H: SettingsHost + 'static>(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    edit: &TextEdit,
+    style: TextStyle,
+    field: fn(&mut State) -> &mut TextEdit,
+    change: fn(&mut dyn SettingsHost, &mut Tx),
+    commit: Option<fn(&mut dyn SettingsHost, &mut Tx)>,
+) -> El {
+    let input = TextInput::new(edit)
         .placeholder(placeholder.to_owned())
         .label(label.to_owned())
         .width(if crate::rows_wrap() { None } else { Some(220.0) })
         .text_style(style)
         .height(28.0)
         .on_edit(move |s: &mut H| field(s.settings_pages_mut()))
-        .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx))
-        .on_submit(move |s: &mut H, tx: &mut Tx| commit(s, tx))
-        .on_blur(move |s: &mut H, tx: &mut Tx| commit(s, tx))
-        .build(&kit(p))
-        .key(key.to_owned())
+        .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx));
+    let built = match commit {
+        Some(commit) => input
+            .on_submit(move |s: &mut H, tx: &mut Tx| commit(s, tx))
+            .on_blur(move |s: &mut H, tx: &mut Tx| commit(s, tx))
+            .build(&kit(p)),
+        None => input.build(&kit(p)),
+    };
+    built.key(key.to_owned())
 }
 
 /// `button-v2` ghost or ghost-muted with an optional leading icon.
@@ -634,22 +667,36 @@ pub fn no_results_words(p: &Pal, query: &str) -> Vec<El> {
         .collect()
 }
 
+/// Compact hash key for palette and readability state shared across Settings memos.
+pub(crate) fn pal_key(p: &Pal) -> (usize, u64, bool, bool, bool, u16) {
+    (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp())
+}
+
+/// Resolves the effective page rendered by [`view`], folding disabled gated pages to their
+/// fallbacks (`Roles -> Models`, `Secrets -> General`).
+pub(crate) fn resolved_page(s: &dyn SettingsHost) -> Page {
+    let st = s.settings_pages();
+    if st.page == Page::Roles && !s.settings().model_roles() {
+        Page::Models
+    } else if st.page == Page::Secrets && s.env_secrets_flag(&st.server.key) == Some(false) {
+        Page::General
+    } else {
+        st.page.clone()
+    }
+}
+
+/// Whether `page` embeds plugin-contributed surfaces whose internal revisions live outside
+/// `SettingsHost`'s tracked cells (`General`, `Servers`, `Extensions`, `Plugin`).
+pub(crate) fn page_uses_plugin_surfaces(page: &Page) -> bool {
+    matches!(page, Page::General | Page::Servers | Page::Extensions | Page::Plugin(_))
+}
+
 /// The content of the open page: a per-server page of a server that can't be reached shows
 /// `SettingsServerUnavailable` under its own header.
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
-    let fallback_models = Page::Models;
-    let fallback_general = Page::General;
-    let page = if s.settings_pages().page == Page::Roles && !s.settings().model_roles() {
-        &fallback_models
-    } else if s.settings_pages().page == Page::Secrets
-        && s.env_secrets_flag(&s.settings_pages().server.key) == Some(false)
-    {
-        &fallback_general
-    } else {
-        &s.settings_pages().page
-    };
+    let page = resolved_page(s);
     if page.per_server() && servers::inventory::selected(s).availability.pages_connection().is_none() {
-        let (key, title, description) = match page {
+        let (key, title, description) = match &page {
             Page::Providers => ("settings-providers-page", t!("settings.providers.title"), t!("settings.providers.description")),
             Page::Models => ("settings-models-page", t!("settings.models.title"), t!("settings.models.description")),
             Page::Roles => ("settings-roles-page", t!("settings.roles.title"), t!("settings.roles.description")),
@@ -660,7 +707,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         };
         return servers::unavailable::view(s, p, key, title, description);
     }
-    match page {
+    match &page {
         Page::Providers => providers::view(s, p),
         Page::Models => models::view(s, p),
         Page::Roles => roles::view(s, p),

@@ -173,21 +173,35 @@ impl Reload {
 /// High-water retention ceiling for total `ServerData::sessions` rows after merging a fresh
 /// newest-500 page. Protected rows and the separate [`MAX_RETAINED_ROOTS`] active-root budget are
 /// always kept even when their combined count exceeds this ceiling.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RETAINED_SESSIONS: usize = 1_000;
+/// Matches the newest-500 page fetch size so fresh refreshes avoid fruitless pruning passes while
+/// still capping historical accumulation at half the desktop ceiling on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const MAX_RETAINED_SESSIONS: usize = 500;
 
 /// Independent retention budget for unarchived root sessions (`parent.is_none() && archived.is_none()`)
 /// so large protected subagent trees on open tabs cannot starve older active roots out of memory.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RETAINED_ROOTS: usize = 1_000;
+#[cfg(target_arch = "wasm32")]
+const MAX_RETAINED_ROOTS: usize = 500;
 
 /// Maximum descendant depth protected beneath an active family root (matches
 /// `shell/memory_reclaim/keep.rs` and `session_cost`).
 const MAX_FAMILY_DEPTH: usize = 32;
 
 /// Minimum `sessions` vector capacity retained before `shrink_to` reclaims peak list spikes.
+#[cfg(not(target_arch = "wasm32"))]
 const MIN_SHRINK_CAPACITY: usize = 256;
+#[cfg(target_arch = "wasm32")]
+const MIN_SHRINK_CAPACITY: usize = 128;
+
+/// Slack above `floor` that triggers `shrink_to` to reclaim excess `sessions` capacity.
+const SHRINK_TRIGGER_SLACK: usize = 64;
 
 /// Extra slots left by `shrink_to` so subsequent live pushes do not immediately reallocate.
-const SHRINK_HEADROOM: usize = 64;
+const SHRINK_HEADROOM: usize = 16;
 
 /// Marks the full transitive ancestor chain of every protected index in `protected`.
 /// Stopping at an already-marked parent is cycle-safe and strictly `O(N)` because the outer loop
@@ -231,7 +245,7 @@ impl App {
         for old in self.sessions.drain(..) {
             if self.recent_page.entries.contains_key(old.id.as_str()) { continue; }
             let vanished = old.parent.is_none()
-                && old.archived.is_none()
+                && !old.is_archived()
                 && prev_listed.contains(old.id.as_str())
                 && (complete || new_oldest.is_some_and(|oldest| old.active_ms() >= oldest));
             if vanished {
@@ -244,7 +258,7 @@ impl App {
         }
         self.prune_stale_sessions(&here, incoming_len, &verify, &mut list);
         let floor = list.len().max(MIN_SHRINK_CAPACITY);
-        if list.capacity() >= floor.saturating_mul(2) {
+        if list.capacity() > floor.saturating_add(SHRINK_TRIGGER_SLACK) {
             list.shrink_to(floor.saturating_add(SHRINK_HEADROOM));
         }
         *self.sessions = list;
@@ -389,7 +403,7 @@ impl App {
                     && (self.stops.has(&s.id)
                         || self.queue.starts.has(&s.id)
                         || (s.parent.is_none()
-                            && ((s.archived.is_none() && s.unread())
+                            && ((!s.is_archived() && s.unread())
                                 || (has_manual_unread
                                     && crate::session_menu::unread::manual(self, here, &s.id)))))
                 {
@@ -401,12 +415,12 @@ impl App {
                 mark(&a.id, false, &mut protected, &mut family_seeds);
             }
             let mut archived_roots: Vec<usize> = (0..len)
-                .filter(|&i| list[i].parent.is_none() && list[i].archived.is_some())
+                .filter(|&i| list[i].parent.is_none() && list[i].is_archived())
                 .collect();
             if archived_roots.len() > arch_limit {
                 archived_roots.select_nth_unstable_by_key(arch_limit, |&i| {
                     let s = &list[i];
-                    (std::cmp::Reverse(s.archived.unwrap_or(0)), std::cmp::Reverse(s.active_ms()), i)
+                    (std::cmp::Reverse(s.archived().unwrap_or(0)), std::cmp::Reverse(s.active_ms()), i)
                 });
                 archived_roots.truncate(arch_limit);
             }
@@ -454,7 +468,7 @@ impl App {
                 let recent_visible =
                     crate::view::sidebar::recent::VISIBLE.saturating_add(self.project_state.recent.revealed);
                 let mut active_roots: Vec<usize> = (0..len)
-                    .filter(|&i| list[i].parent.is_none() && list[i].archived.is_none())
+                    .filter(|&i| list[i].parent.is_none() && !list[i].is_archived())
                     .collect();
                 if active_roots.len() > recent_visible {
                     active_roots.select_nth_unstable_by_key(recent_visible, |&i| {
@@ -470,12 +484,12 @@ impl App {
             // Separate unarchived-root budget so large protected subagent trees cannot starve older
             // active roots out of memory.
             let protected_active_roots = (0..len)
-                .filter(|&i| protected[i] && list[i].parent.is_none() && list[i].archived.is_none())
+                .filter(|&i| protected[i] && list[i].parent.is_none() && !list[i].is_archived())
                 .count();
             let root_budget = MAX_RETAINED_ROOTS.saturating_sub(protected_active_roots);
             if root_budget > 0 {
                 let mut extra_roots: Vec<usize> = (0..len)
-                    .filter(|&i| !protected[i] && list[i].parent.is_none() && list[i].archived.is_none())
+                    .filter(|&i| !protected[i] && list[i].parent.is_none() && !list[i].is_archived())
                     .collect();
                 if extra_roots.len() > root_budget {
                     extra_roots.select_nth_unstable_by_key(root_budget, |&i| {
@@ -494,7 +508,7 @@ impl App {
             let extra_budget = MAX_RETAINED_SESSIONS.saturating_sub(protected_count);
             if extra_budget > 0 {
                 let mut unprotected: Vec<usize> = (0..len)
-                    .filter(|&i| !protected[i] && (list[i].parent.is_some() || list[i].archived.is_some()))
+                    .filter(|&i| !protected[i] && (list[i].parent.is_some() || list[i].is_archived()))
                     .collect();
                 if unprotected.len() > extra_budget {
                     unprotected.select_nth_unstable_by_key(extra_budget, |&i| {
