@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use opencode_kit::model::{Assistant, Message, Part, Transcript};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::App;
@@ -92,7 +93,7 @@ impl EventPreCheck {
                     let part_idx = text_slot(&a.parts, ordinal).or_else(|| text_slot(&a.parts, None));
                     match part_idx.and_then(|k| a.parts.get(k)) {
                         Some(Part::Text { text }) => {
-                            let (was_nonempty, first_line_settled) = text_line_state_bounded(text);
+                            let (was_nonempty, first_line_settled) = text.with_str(text_line_state_bounded);
                             PreDetail::TextDelta {
                                 msg_at,
                                 parts_len: a.parts.len(),
@@ -239,8 +240,12 @@ fn hash_assistant_message(a: &Assistant, settle_text: bool) -> u64 {
                     .hash(&mut h);
             }
             Part::Text { text } => {
-                if has_non_whitespace(text) {
-                    (1u8, settle_text.then(|| first_line_trimmed(text))).hash(&mut h);
+                if !text.is_blank() {
+                    if settle_text {
+                        text.with_str(|s| (1u8, Some(first_line_trimmed(s))).hash(&mut h));
+                    } else {
+                        (1u8, None::<Option<&str>>).hash(&mut h);
+                    }
                 }
             }
             Part::Reasoning { .. } => {}
@@ -454,7 +459,7 @@ pub(super) struct ChildStampCache {
     /// `(keys_epoch, sessions_stamp)` matches.
     family: Vec<FamilyEntry>,
     /// Bounded LRU of incremental per-child semantic summaries keyed by child session ID.
-    per_child: HashMap<String, ChildSummary>,
+    per_child: FxHashMap<String, ChildSummary>,
     /// Bounded LRU whole-call memo keyed by `shown`, valid while
     /// `(transcripts_stamp, sessions_stamp, running_stamp)` matches.
     last: Vec<LastStampMemo>,
@@ -545,7 +550,7 @@ impl App {
     /// answer — never child text/reasoning token deltas while running).
     pub(crate) fn shown_transcript_stamp(&self, shown: &str) -> (u64, u64, u64) {
         let t_stamp = (rune::Tracked::id(&self.transcripts), rune::Tracked::version(&self.transcripts));
-        let s_stamp = (rune::Tracked::id(&self.sessions), rune::Tracked::version(&self.sessions));
+        let s_stamp = crate::session_cost::sessions_structural_version(self);
         let r_stamp = (rune::Tracked::id(&self.running), rune::Tracked::version(&self.running));
         let mut cache = self.transcript_edits.stamp_cache.borrow_mut();
         let tick = cache.next_tick();
@@ -571,7 +576,7 @@ impl App {
                     .keys()
                     .filter(|cid| {
                         cid.as_str() != shown
-                            && self.session(cid).is_some_and(|info| {
+                            && self.session_untracked(cid).is_some_and(|info| {
                                 info.parent.as_deref() == Some(shown) || self.descends(cid, shown)
                             })
                     })

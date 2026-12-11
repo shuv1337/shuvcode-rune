@@ -1,7 +1,7 @@
 //! A project tile's hue, for UI that echoes the icon (the side tabs' `Icon tint` group labels):
 //! the colourful pixels of its image, else its chosen avatar colour. A neutral tile has none.
 
-use super::{AdaptedKey, Icons, Project, Shown, chosen_color, insert_capped};
+use super::{AdaptedKey, Icons, Project, Shown, cached_or, chosen_color};
 
 /// The OKLCH hue each of Desktop's avatar colours sits at, in `Palette::avatars` order: orange,
 /// yellow, cyan, green, red, pink, blue, purple, and gray, which has none.
@@ -28,17 +28,12 @@ impl Icons {
             .or_else(|| chosen_color(project.color).and_then(|v| AVATAR_HUES[v]))
     }
 
-    fn cached_hue(&self, key: AdaptedKey, src: &image::RgbaImage) -> Option<f32> {
-        if let Some(&hue) = self.hues.borrow().get(&key) {
-            return hue;
-        }
-        let hue = image_hue(src);
-        insert_capped(&mut self.hues.borrow_mut(), MAX_HUES, key, hue);
-        hue
+    fn cached_hue(&self, key: AdaptedKey, src: &crate::pixels::RgbaImage) -> Option<f32> {
+        cached_or(&self.hues, MAX_HUES, key, || image_hue(src))
     }
 }
 
-fn image_hue(img: &image::RgbaImage) -> Option<f32> {
+fn image_hue(img: &crate::pixels::RgbaImage) -> Option<f32> {
     let (mut a, mut b, mut opaque, mut colourful) = (0.0_f32, 0.0_f32, 0_u32, 0_u32);
     for px in img.pixels() {
         let [r, g, bl, alpha] = px.0;

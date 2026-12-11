@@ -9,6 +9,9 @@ pub const HOMEPAGE: &str = "https://github.com/shuv1337/shuvcode-rune";
 /// The scheme OpenCode Desktop registers. The install takes it too, so `opencode://open?project=…`
 /// opens the project here; OpenCode Desktop takes it back each time it starts.
 pub const OPENCODE_SCHEME: &str = "opencode";
+/// The official Electron install's ID, used by the imported migration and path-protection code.
+/// shuv1337 fork: Shuvcode's stable build takes its own family ID, so it never migrates that install.
+pub const STABLE_ID: &str = "ai.opencode.desktop";
 /// The id every build's own id starts with (`dev.shuv.shuvcode-rune.dev`, `….pr.12`).
 pub(crate) const FAMILY: &str = "dev.shuv.shuvcode-rune";
 

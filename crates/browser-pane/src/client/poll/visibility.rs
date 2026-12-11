@@ -11,11 +11,6 @@ use super::super::BrowserHost;
 const MAX_RETAINED_HIDDEN_SURFACES: usize = 6;
 
 impl BrowserHost {
-    /// Whether the connected engine supports `SetVisibleTabs` and `SetTabUnthrottled`.
-    pub fn engine_tab_lifecycle(&self) -> bool {
-        self.caps.tab_lifecycle()
-    }
-
     /// Currently tracked visible browser tab ids (read-only fast path for callers behind `Tracked`).
     pub fn visible_tabs(&self) -> &[u64] {
         &self.visible_tabs
@@ -25,8 +20,11 @@ impl BrowserHost {
     pub(crate) fn forget_dmabuf_pool(&self, tab_id: u64) {
         #[cfg(all(feature = "engine", target_os = "linux"))]
         {
-            if let Some(pools) = self.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-                pools.lock().unwrap_or_else(PoisonError::into_inner).forget(tab_id);
+            let outer = self.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner);
+            let shared = outer.clone();
+            drop(outer);
+            if let Some(shared) = shared {
+                shared.request(tab_id, crate::dmabuf::PoolOp::Forget);
             }
         }
         #[cfg(not(all(feature = "engine", target_os = "linux")))]
@@ -37,8 +35,11 @@ impl BrowserHost {
     pub(crate) fn close_dmabuf_pool(&self, tab_id: u64) {
         #[cfg(all(feature = "engine", target_os = "linux"))]
         {
-            if let Some(pools) = self.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-                pools.lock().unwrap_or_else(PoisonError::into_inner).close(tab_id);
+            let outer = self.dmabuf_pools.lock().unwrap_or_else(PoisonError::into_inner);
+            let shared = outer.clone();
+            drop(outer);
+            if let Some(shared) = shared {
+                shared.request(tab_id, crate::dmabuf::PoolOp::Close);
             }
         }
         #[cfg(not(all(feature = "engine", target_os = "linux")))]

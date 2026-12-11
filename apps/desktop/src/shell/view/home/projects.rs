@@ -299,7 +299,7 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
 fn project_unread<'a>(s: &'a App, proj: &'a model::Project) -> impl Iterator<Item = &'a SessionInfo> + 'a {
     let dir = crate::projects::clean_dir(&proj.directory);
     s.sessions.iter().filter(move |i| {
-        i.parent.is_none() && i.archived.is_none() && (i.unread() || crate::session_menu::unread::manual(s, crate::servers::runtime::active(s), &i.id)) && crate::projects::clean_dir(&i.directory) == dir
+        i.parent.is_none() && !i.is_archived() && (i.unread() || crate::session_menu::unread::manual(s, crate::servers::runtime::active(s), &i.id)) && crate::projects::clean_dir(&i.directory) == dir
     })
 }
 
@@ -351,17 +351,18 @@ fn picker_label(selected: Option<&model::Project>, scoped: Option<&str>) -> Stri
 pub(super) fn dropdown_trigger(s: &App, p: &Pal, selected: Option<&model::Project>) -> El {
     let open = s.project_state.home_menu_open;
     let scoped = scoped_server(s, selected);
+    let all_hosts = super::all_hosts::shown(s);
     let lead = match selected {
-        _ if super::all_hosts::shown(s) => icon(&ic::GLOBE, 16.0).color(p.text),
+        _ if all_hosts => icon(&ic::GLOBE, 16.0).color(p.text),
         Some(proj) => crate::icons::badge(s, p, Some(proj), &proj.name),
         None => icon(if scoped.is_some() { &ic::SERVER } else { &ic::FOLDER }, 16.0).color(p.text),
     };
     // shuv1337 fork: the picker names All hosts while it's chosen.
-    let label = if super::all_hosts::shown(s) { t!("rune.home.allHosts").to_owned() } else { picker_label(selected, scoped.as_deref()) };
+    let label = if all_hosts { t!("rune.home.allHosts").to_owned() } else { picker_label(selected, scoped.as_deref()) };
     // With several servers, the focused one's name under it, muted at 70%
     // (`leading-[var(--line-height-compact)]`); not when the first line already names it.
     let name = text(label).key("name").font(UI).color(p.text).truncate().dir(rune::Direction::Auto);
-    let server = (scoped.is_none() && s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() > 1).then(|| {
+    let server = (!all_hosts && scoped.is_none() && s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() > 1).then(|| {
         let key = crate::projects::home::server(s);
         s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().find(|v| v.key == key).map(|v| text(v.label.clone()).key("server").font(UI).color(p.muted).opacity(0.7).truncate().dir(rune::Direction::Auto))
     });

@@ -36,6 +36,60 @@ macro_rules! choice {
 }
 pub use crate::choice;
 
+/// Defines a closed settings enum with inherent `ALL`, `name`, `label`, and `parse`.
+macro_rules! named_enum {
+    (@count) => { 0usize };
+    (@count $head:ident $($tail:ident)*) => { 1usize + $crate::prefs::named_enum!(@count $($tail)*) };
+    (@base $(#[$doc:meta])* $ty:ident { $($(#[$vdoc:meta])* $v:ident => $name:literal, $label:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $ty {
+            $($(#[$vdoc])* $v,)+
+        }
+
+        impl $ty {
+            pub const ALL: [Self; $crate::prefs::named_enum!(@count $($v)+)] = [$(Self::$v),+];
+            pub fn name(self) -> &'static str { match self { $(Self::$v => $name),+ } }
+            pub fn label(self) -> &'static str { match self { $(Self::$v => opencode_i18n::t!($label)),+ } }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } default $d:ident) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+        impl Default for $ty {
+            fn default() -> Self { Self::$d }
+        }
+        impl $ty {
+            pub fn parse(v: Option<&str>) -> Self {
+                Self::ALL.into_iter().find(|c| Some(c.name()) == v).unwrap_or_default()
+            }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } default_str $d:ident) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+        impl Default for $ty {
+            fn default() -> Self { Self::$d }
+        }
+        impl $ty {
+            /// Parses a saved name, falling back to the default variant when unknown.
+            pub fn parse(name: &str) -> Self {
+                Self::ALL.into_iter().find(|c| c.name() == name).unwrap_or_default()
+            }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } optional) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+        impl $ty {
+            pub fn parse(v: &str) -> Option<Self> {
+                Self::ALL.into_iter().find(|c| c.name() == v)
+            }
+        }
+    };
+    ($(#[$doc:meta])* $ty:ident { $($body:tt)+ } no_parse) => {
+        $crate::prefs::named_enum!(@base $(#[$doc])* $ty { $($body)+ });
+    };
+}
+pub(crate) use named_enum;
+
 choice! {
     /// Where Ctrl+N and New session start a draft (`workspaces.startIn`): the project on screen
     /// (or the last one looked at), or the server's default directory (`GET /api/location`).
@@ -246,9 +300,10 @@ impl crate::Settings {
     }
 
     /// Experimental › New Code Mode timeline (`general.newCodeModeTimeline`, `opencode#67515`):
-    /// flatten Code Mode scripts into native timeline rows even when `full_codemode` is on.
+    /// flatten Code Mode scripts into native timeline rows even when `full_codemode` is on (on by
+    /// default unless turned off).
     pub fn new_code_mode_timeline(&self) -> bool {
-        self.new_code_mode_timeline.unwrap_or(false)
+        self.new_code_mode_timeline.unwrap_or(true)
     }
 
     /// Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`):
@@ -261,6 +316,13 @@ impl crate::Settings {
     /// menu replacing the model dialog on wider screens (off by default).
     pub fn model_presets(&self) -> bool {
         self.model_presets.unwrap_or(false)
+    }
+
+    /// Experimental › Model favorites in one list (`modelPresetsList`, Rune's own): the preset
+    /// menu without its Favorites and All views. On by default while the design is tried; it
+    /// shows only with Model favorites on.
+    pub fn model_presets_list(&self) -> bool {
+        self.model_presets_list.unwrap_or(true)
     }
 
     /// Experimental › Model roles (`general.modelRoles`, `opencode#69420`): dedicated Settings ›

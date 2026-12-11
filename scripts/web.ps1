@@ -16,6 +16,8 @@
 
 .EXAMPLE
   pwsh scripts/web.ps1                      # release build, serve on 8790
+  pwsh scripts/web.ps1 -Playground          # opt-in zero-backend WebGPU playground (target/web-playground on 8791)
+  pwsh scripts/web.ps1 -Playground -Check   # cargo check the playground feature for wasm32 + web-clock
   pwsh scripts/web.ps1 -Dev -Port 8791      # quicker build, bigger and slower page
   pwsh scripts/web.ps1 -NoServe             # build only (CI)
   pwsh scripts/web.ps1 -NoBuild             # serve the last build
@@ -26,6 +28,7 @@
 #>
 param(
   [int]$Port = 8790,
+  [switch]$Playground,
   [switch]$Dev,
   [switch]$NoBuild,
   [switch]$SkipCargo,
@@ -38,7 +41,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-if (-not $Out) { $Out = Join-Path $root 'target/web' }
+if ($Playground -and -not $PSBoundParameters.ContainsKey('Port')) { $Port = 8791 }
+if (-not $Out) { $Out = Join-Path $root ($(if ($Playground) { 'target/web-playground' } else { 'target/web' })) }
 $buildProfile = if ($Dev) { 'debug' } else { 'release' }
 
 if (-not $NoBuild) {
@@ -53,7 +57,9 @@ if (-not $NoBuild) {
   if ($Check) {
     Push-Location $root
     try {
-      & $runCargo @wrap check -p opencode-web --lib --target wasm32-unknown-unknown
+      $checkArgs = @('check', '-p', 'opencode-web', '--lib', '--target', 'wasm32-unknown-unknown')
+      if ($Playground) { $checkArgs += @('--features', 'playground') }
+      & $runCargo @wrap @checkArgs
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
       # std::time::Instant panics in a browser; clippy can't ban it natively, where rune's is std's.
       & bun (Join-Path $PSScriptRoot 'web-clock.ts')
@@ -71,6 +77,7 @@ if (-not $NoBuild) {
   if (-not $js) { throw 'scripts/web.ps1 needs Bun or Node.js 18 or newer on PATH for its build steps (scripts/web-*.mjs); neither is there.' }
   Write-Host "Build steps run with $js"
   $cargoArgs = @('build', '-p', 'opencode-web', '--lib', '--target', 'wasm32-unknown-unknown')
+  if ($Playground) { $cargoArgs += @('--features', 'playground') }
   if (-not $Dev) {
     # Small rather than fast to build: one codegen unit, size-optimised, thin LTO, no symbols.
     $cargoArgs += '--release'
@@ -101,7 +108,7 @@ if (-not $NoBuild) {
   $bindgen = @('--target', 'web', '--out-dir', $next, '--out-name', 'app')
   & wasm-bindgen @bindgen $wasm
   if ($LASTEXITCODE) { throw "wasm-bindgen failed ($LASTEXITCODE)" }
-  # The functions the page's warming workers compile ahead of it (`web-warm.mjs`, index.html), found
+  # The functions the page's warming workers compile ahead of it (`web-warm.mjs`, boot.js, warm.js), found
   # by the module's names, which a release then drops.
   $warm = @((Join-Path $next 'app_bg.wasm'), (Join-Path $root 'apps/web/warm.txt'))
   if ($Dev -or $Names) { $warm += '--keep-names' }
@@ -114,24 +121,48 @@ if (-not $NoBuild) {
   New-Item -ItemType Directory -Force (Join-Path $next 'spell') | Out-Null
   Copy-Item (Join-Path $root 'apps/web/spell/*') (Join-Path $next 'spell') -Include '*.aff', '*.dic', '*.LICENSE.txt'
   Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') $next
+  # Bundled themes catalog and About's decorative brush SVG, fetched lazily on demand.
+  Copy-Item (Join-Path $root 'apps/desktop/assets/themes.json') $next
+  New-Item -ItemType Directory -Force (Join-Path $next 'assets') | Out-Null
+  Copy-Item (Join-Path $root 'features/settings/assets/anomaly-brush.svg.body') (Join-Path $next 'assets')
   # Every locale's messages but English, which the module carries; the page fetches the one it shows.
   & $js (Join-Path $PSScriptRoot 'web-i18n.mjs') (Join-Path $next 'i18n')
   if ($LASTEXITCODE) { throw "web-i18n failed ($LASTEXITCODE)" }
-  # A release ships the module and the fonts Brotli-compressed beside themselves, as a static host
-  # serves them (`web-serve.ts` sends them to a browser that takes br): the module's 35 MB on the
-  # wire becomes about 10, the terminal's 4.8 MB face about 2.
-  if (-not $Dev) {
-    $packed = @(Join-Path $next 'app_bg.wasm') + @(Get-ChildItem (Join-Path $next 'fonts'), (Join-Path $next 'i18n'), (Join-Path $next 'spell') -File | ForEach-Object FullName)
-    & $js -e "const z = require('node:zlib'); const fs = require('node:fs'); for (const f of process.argv.slice(1)) { const b = fs.readFileSync(f); fs.writeFileSync(f + '.br', z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } })); }" @packed
-    if ($LASTEXITCODE) { throw "brotli failed ($LASTEXITCODE)" }
-  }
   # The sound effects the page plays when they're asked for (apps/desktop/src/workspace/system/sounds.rs).
   Copy-Item -Recurse (Join-Path $root 'apps/desktop/assets/sounds') (Join-Path $next 'sounds')
   # What a phone's Home Screen reads: the web app manifest and the app's icons (`apps/web/pwa`).
   Copy-Item -Recurse (Join-Path $root 'apps/web/pwa/*') $next
-  # The page (with the module's size, the build's id and its English messages) and its service worker.
-  & $js (Join-Path $PSScriptRoot 'web-page.mjs') $next
+  # The page (with its external CSP scripts, the build's id and English messages) and its service worker.
+  $pageArgs = @($next)
+  if ($Playground) { $pageArgs += '--playground' }
+  & $js (Join-Path $PSScriptRoot 'web-page.mjs') @pageArgs
   if ($LASTEXITCODE) { throw "web-page failed ($LASTEXITCODE)" }
+  # A release ships every compressible emitted asset (Wasm, JS bundles + snippets, HTML, manifest,
+  # locales, fonts, and dictionaries) Brotli-11 precompressed beside itself after final page
+  # generation, as a static host serves them (`web-serve.ts` sends `.br` with `Vary: Accept-Encoding`).
+  if (-not $Dev) {
+    $brotliScript = @'
+const z = require('node:zlib'), fs = require('node:fs'), p = require('node:path');
+const exts = new Set(['.wasm', '.js', '.html', '.json', '.webmanifest', '.otf', '.ttf', '.dic', '.aff', '.md', '.body']);
+const text = new Set(['.js', '.html', '.json', '.webmanifest', '.dic', '.aff', '.md', '.body']);
+const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(p.join(d, e.name)) : [p.join(d, e.name)]);
+let count = 0, raw = 0, packed = 0;
+for (const f of walk(process.argv[1]).sort()) {
+  const ext = p.extname(f).toLowerCase();
+  if (!exts.has(ext)) continue;
+  const b = fs.readFileSync(f);
+  const mode = text.has(ext) ? z.constants.BROTLI_MODE_TEXT : z.constants.BROTLI_MODE_GENERIC;
+  const out = z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_MODE]: mode, [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } });
+  if (out.length < b.length) {
+    fs.writeFileSync(f + '.br', out);
+    count++; raw += b.length; packed += out.length;
+  }
+}
+console.log(`web brotli: ${count} files, ${raw} -> ${packed} bytes`);
+'@
+    & $js -e $brotliScript $next
+    if ($LASTEXITCODE) { throw "brotli failed ($LASTEXITCODE)" }
+  }
   Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
   Move-Item $next $Out
   $size = (Get-Item (Join-Path $Out 'app_bg.wasm')).Length
@@ -139,7 +170,22 @@ if (-not $NoBuild) {
 }
 
 if (-not $NoServe) {
-  if (-not (Test-Path (Join-Path $Out 'index.html'))) { throw "Nothing built in $Out yet: run without -NoBuild first." }
-  Write-Host "Serving $Out on http://127.0.0.1:$Port/ (Ctrl+C stops it)"
+  $indexPath = Join-Path $Out 'index.html'
+  if (-not (Test-Path $indexPath)) { throw "Nothing built in $Out yet: run without -NoBuild first." }
+  $indexHtml = Get-Content -Raw $indexPath
+  if ($indexHtml -match '<script id="page" type="application/json">(.*?)</script>') {
+    $pageMeta = $Matches[1] | ConvertFrom-Json
+    $stagedPlayground = [bool]($pageMeta.PSObject.Properties['playground'] -and $pageMeta.playground -eq $true)
+    if ($stagedPlayground -ne [bool]$Playground) {
+      $want = if ($Playground) { 'playground' } else { 'production' }
+      $have = if ($stagedPlayground) { 'playground' } else { 'production' }
+      throw "Staged folder $Out was built in $have mode, not $want mode; re-run without -NoBuild or pick the matching folder."
+    }
+  }
+  if ($Playground) {
+    Write-Host "Serving playground $Out on http://127.0.0.1:$Port/ (?scene=streaming | ?story=Composer/Composer; Ctrl+C stops it)"
+  } else {
+    Write-Host "Serving $Out on http://127.0.0.1:$Port/ (Ctrl+C stops it)"
+  }
   & bun (Join-Path $PSScriptRoot 'web-serve.ts') $Out $Port
 }

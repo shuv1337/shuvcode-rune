@@ -10,15 +10,19 @@ use super::scheme::same_path;
 
 /// The receipt's file name in the install root.
 pub const RECEIPT: &str = "install.json";
-/// The release this install follows: `https://anoma.ly/release/opencode/desktop-rune/dev.json`
+/// The release this install follows: `https://anoma.ly/release/opencode/desktop-rune/<channel>.json`
 /// (`features/updater/src/protocol.rs` `APP_NAME`, `ARTIFACT_NAME`; `feed.rs` `CHANNEL`).
 const APP: &str = "opencode";
 const ARTIFACT: &str = "desktop-rune";
-const CHANNEL: &str = "dev";
+const PRODUCT: &str = "shuvcode-rune";
+const CHANNEL: &str = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+    Some(channel) if matches!(channel.as_bytes(), b"stable") => "stable",
+    _ => "dev",
+};
 
 /// Writes the receipt for the install at `root`.
 pub fn write_receipt(root: &Path) -> Result<(), String> {
-    let receipt = serde_json::json!({ "app": APP, "artifact": ARTIFACT, "channel": CHANNEL, "method": "direct", "root": root.to_string_lossy() });
+    let receipt = serde_json::json!({ "app": APP, "artifact": ARTIFACT, "channel": CHANNEL, "method": "direct", "root": root.to_string_lossy(), "product": PRODUCT });
     let path = root.join(RECEIPT);
     let partial = root.join(format!("{RECEIPT}.partial"));
     std::fs::write(&partial, receipt.to_string()).and_then(|()| std::fs::rename(&partial, &path)).map_err(|e| {
@@ -30,14 +34,23 @@ pub fn write_receipt(root: &Path) -> Result<(), String> {
 /// Whether `root` carries our receipt, naming this app, artifact and channel, the direct method
 /// and `root` itself.
 pub fn has_receipt(root: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(root.join(RECEIPT)) else { return false };
-    let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    let Some(receipt) = read_root_receipt(root) else { return false };
     let field = |name: &str| receipt.get(name).and_then(serde_json::Value::as_str);
     field("app") == Some(APP)
         && field("artifact") == Some(ARTIFACT)
         && field("channel") == Some(CHANNEL)
         && field("method") == Some("direct")
-        && field("root").is_some_and(|r| same_path(Path::new(r), root))
+}
+
+/// shuv1337 fork: detached uninstall cleanup needs proof of ownership after registry removal.
+pub fn has_shuvcode_receipt(root: &Path) -> bool {
+    read_root_receipt(root).is_some_and(|receipt| receipt["product"].as_str() == Some(PRODUCT))
+}
+
+fn read_root_receipt(root: &Path) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    same_path(Path::new(receipt["root"].as_str()?), root).then_some(receipt)
 }
 
 /// Whether the setup installed `root`: an Apps & features entry of the app names it. Installs

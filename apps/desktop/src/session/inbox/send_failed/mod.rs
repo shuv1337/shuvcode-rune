@@ -5,11 +5,11 @@ pub use opencode_feature_inbox::send_failed::*;
 pub(crate) mod stories;
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 
 use opencode_kit::client::{PathAttachment, Prompt, Server, Write};
 use opencode_kit::model::{Attachment, Inbox, Message, ModelRef, PromptComment, Transcript};
 use opencode_kit::wire_error::WireError;
+use rune::task::Queue;
 use rune::{TextEdit, Tx};
 use session_view::composer::history::Entry;
 
@@ -75,7 +75,7 @@ impl SendFailedHost for App {
         matches!(*self.source, Source::Live { allow_send: true, .. })
     }
 
-    fn live_writer(&self) -> Option<Sender<Write>> {
+    fn live_writer(&self) -> Option<Queue<Write>> {
         match &*self.source {
             Source::Live { writes: Some(writer), .. } => Some(writer.clone()),
             _ => None,
@@ -115,7 +115,7 @@ impl SendFailedHost for App {
     }
 
     fn composer_has_attachments(&self) -> bool {
-        self.composer_ext.attach.any()
+        self.composer_ext.attach.any() || self.has_any_draft_blobs()
     }
 
     fn composer_has_context_or_uploads(&self) -> bool {
@@ -163,7 +163,7 @@ impl SendFailedHost for App {
     fn restore_inactive_draft(&mut self, session: &str, entry: Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) {
         if self.capture_draft(session).is_empty() {
             let caret = entry.text.len();
-            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, context: Vec::new(), quotes });
+            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, dehydrated: Vec::new(), paths, context: Vec::new(), quotes });
         }
     }
 

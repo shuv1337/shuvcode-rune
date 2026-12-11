@@ -149,6 +149,11 @@ fn uninstall(a: &Args) -> i32 {
         }
         return 1;
     }
+    // shuv1337 fork: upgrade older registered installs' receipts before removing their registry entry.
+    if !win_install::has_shuvcode_receipt(&root) && let Err(why) = win_install::write_receipt(&root) {
+        a.log(&format!("couldn't mark this Shuvcode install for cleanup: {why}"));
+        return 1;
+    }
     let started = rune::time::Instant::now();
     for line in win_install::unregister(&p, &root) {
         a.log(&line);
@@ -196,12 +201,16 @@ fn start_cleanup(root: &Path, caches: bool, delete_data: bool, log: Option<&Path
 }
 
 fn cleanup(a: &Args) -> i32 {
-    // Anyone can start this with any `--root`: it must be an install folder of the app.
+    wait_for_exit(a.wait);
     if let Err(why) = check_root(&a.root) {
         a.log(&format!("{} isn't an install folder ({why}); nothing removed", a.root.display()));
         return 2;
     }
-    wait_for_exit(a.wait);
+    // shuv1337 fork: the executable name alone also matches official Rune installs.
+    if !win_install::has_shuvcode_receipt(&a.root) {
+        a.log(&format!("{} has no Shuvcode install receipt; nothing removed", a.root.display()));
+        return 2;
+    }
     let plan = plan(&a.root, a.caches, a.delete_data);
     for why in &plan.kept {
         a.log(&format!("kept the app's data: {why}"));
@@ -300,10 +309,16 @@ fn check_tree(target: &Path, base: &Path) -> Result<(), String> {
 }
 
 /// What follows `base` in `path`, compared without regard to case; none when it isn't inside.
+/// Walks both paths' components once, folding each pair in place: no lowered copy of either.
 fn inside(path: &Path, base: &Path) -> Option<PathBuf> {
-    let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let (p, b) = (lower(path), lower(base));
-    (p.len() >= b.len() && p[..b.len()] == b[..]).then(|| path.components().skip(b.len()).collect())
+    let mut rest = path.components();
+    for b in base.components() {
+        let p = rest.next()?;
+        if !fold_eq(&p.as_os_str().to_string_lossy(), &b.as_os_str().to_string_lossy()) {
+            return None;
+        }
+    }
+    Some(rest.collect())
 }
 
 /// Refuses while a copy of the app holds this build's profile (its lease, `opencode.sqlite-boot`,
@@ -329,6 +344,7 @@ fn folder_of(id: &str) -> String {
     if crate::dirs::rooted() {
         return "shuvcode-rune".to_owned();
     }
+    // shuv1337 fork: resolve data folders only in the Shuvcode family.
     match id.strip_prefix("dev.shuv.shuvcode-rune.") {
         Some(own @ ("stable" | "beta")) => format!("shuvcode-rune.{own}"),
         Some(own) => own.strip_prefix("pr.").map_or_else(|| "shuvcode-rune".to_owned(), |n| format!("shuvcode-rune.pr-{n}")),
@@ -436,8 +452,14 @@ fn wait_for_exit(pid: u32) {
 }
 
 fn same(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b)
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    fold_eq(a.trim_end_matches('\\'), b.trim_end_matches('\\'))
+}
+
+/// `a` and `b` are the same text without regard to case. ASCII folds in place; anything else
+/// keeps `str::to_lowercase`'s Unicode comparison.
+fn fold_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { a.to_lowercase() == b.to_lowercase() }
 }
 
 mod dialog {
@@ -463,10 +485,10 @@ mod dialog {
     pub fn confirm(p: &Product, own_data: bool) -> Option<bool> {
         let title = wide(&format!("Uninstall {}", p.name()));
         let instruction = wide(&format!("Uninstall {}?", p.name()));
-        let content = wide(if own_data {
-            "This removes the app and its Start menu and desktop shortcuts. Your OpenCode sessions stay on the server."
+        let content = wide(&if own_data {
+            "This removes the app and its Start menu and desktop shortcuts. Your OpenCode sessions stay on the server.".to_owned()
         } else {
-            "This removes the app and its Start menu and desktop shortcuts. Its settings stay for the other OpenCode (Rune) installed, and your OpenCode sessions stay on the server."
+            format!("This removes the app and its Start menu and desktop shortcuts. Its settings stay for the other {} installed, and your OpenCode sessions stay on the server.", p.name())
         });
         let verification = wide("Also delete my settings, tabs, drafts and caches");
         let label = wide("Uninstall");

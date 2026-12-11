@@ -8,6 +8,16 @@ version=${OPENCODE_RUNE_VERSION:?}
 expected="shuvcode-rune $version (${OPENCODE_RUNE_BUILD_CHANNEL:?})"
 [[ $("$bin" --version) == "$expected" ]] || { echo "Expected $expected" >&2; exit 1; }
 
+# shuv1337 fork: every channel installs beside OpenCode, including stable.
+app_name="Shuvcode (Rune)"
+slug=shuvcode-rune
+wm_class=$slug
+if [[ $OPENCODE_RUNE_BUILD_CHANNEL == stable ]]; then
+  icon_assets=$(dirname "$0")/../assets/icon-prod
+else
+  icon_assets=$(dirname "$0")/../assets/icon
+fi
+
 machine=$(uname -m)
 case $machine in
   x86_64) arch=x64 deb_arch=amd64 runtime_asset_id=326011592 runtime_sha=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
@@ -22,9 +32,9 @@ root=$work/root
 # Standard hicolor-icon-theme sizes (freedesktop hicolor index.theme stops at 512x512; 1024x1024
 # is not listed in index.theme so KDE/GTK icon loaders ignore it).
 icon_dir=share/icons/hicolor
-icon=$icon_dir/512x512/apps/shuvcode-rune.png
-desktop=share/applications/shuvcode-rune.desktop
-doc=share/doc/shuvcode-rune
+icon=$icon_dir/512x512/apps/$slug.png
+desktop=share/applications/$wm_class.desktop
+doc=share/doc/$slug
 # The app's own URL scheme, as the binary has it (`win_install::Product::from_build`): the one
 # the build was given, else the channel's. The desktop file claims it, so `xdg-open` and a
 # browser hand its links to the app (the OpenCode Console's return after a sign-in is one);
@@ -32,24 +42,60 @@ doc=share/doc/shuvcode-rune
 scheme=${OPENCODE_RUNE_URL_SCHEME:-}
 if [[ -z $scheme ]]; then
   case $OPENCODE_RUNE_BUILD_CHANNEL in
-    local) scheme=shuvcode-rune-dev ;;
-    stable | beta) scheme=shuvcode-rune-$OPENCODE_RUNE_BUILD_CHANNEL ;;
-    *) scheme=shuvcode-rune ;;
+    stable | beta) scheme=$slug-$OPENCODE_RUNE_BUILD_CHANNEL ;;
+    local) scheme=$slug-dev ;;
+    *) scheme=$slug ;;
   esac
 fi
 scheme=${scheme,,}
-install -Dm755 "$bin" "$root/usr/bin/shuvcode-rune"
-# Strip shuvcode-rune, removing ~45 MB of .symtab/.strtab while keeping .eh_frame for panic
+install -Dm755 "$bin" "$root/usr/bin/$slug"
+# Strip the executable, removing ~45 MB of .symtab/.strtab while keeping .eh_frame for panic
 # unwinding. RPM disables __strip globally so bundled opencode-cli's EOF Bun payload stays intact.
 if [ "${OPENCODE_RUNE_KEEP_SYMBOLS:-0}" != "1" ]; then
   if command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "$root/usr/bin/shuvcode-rune"
-    "$root/usr/bin/shuvcode-rune" --unwind-check >/dev/null
+    strip --strip-unneeded "$root/usr/bin/$slug"
+    "$root/usr/bin/$slug" --unwind-check >/dev/null
   else
-    echo "package-linux: strip not found; shipping unstripped shuvcode-rune" >&2
+    echo "package-linux: strip not found; shipping unstripped $slug" >&2
   fi
 fi
-office_out=$("$root/usr/bin/shuvcode-rune" --office-check 2>&1) || {
+check_elf_glibc() {
+  local elf=$1
+  local max_glibc=$2
+  command -v readelf >/dev/null 2>&1 || {
+    echo "package-linux: readelf not found (install binutils) while OPENCODE_RUNE_MAX_GLIBC=$max_glibc is set" >&2
+    return 1
+  }
+  local elf_info
+  elf_info=$(readelf -dV "$elf")
+  if grep -E '\(NEEDED\).*\[libstdc\+\+\.so\.6\]' <<< "$elf_info" >/dev/null; then
+    echo "package-linux: $elf dynamically links libstdc++.so.6 (DT_NEEDED):" >&2
+    grep -E '\(NEEDED\)' <<< "$elf_info" >&2 || true
+    return 1
+  fi
+  local versions ver highest max_found=""
+  local -a bad=()
+  versions=$(grep -Eo 'GLIBC_[0-9]+(\.[0-9]+)+' <<< "$elf_info" | sed 's/^GLIBC_//' | sort -uV || true)
+  while IFS= read -r ver; do
+    [ -n "$ver" ] || continue
+    max_found="$ver"
+    highest=$(printf '%s\n%s\n' "$max_glibc" "$ver" | sort -V | tail -n1)
+    if [ "$highest" != "$max_glibc" ]; then
+      bad+=("GLIBC_$ver")
+    fi
+  done <<< "$versions"
+  if [ "${#bad[@]}" -gt 0 ]; then
+    echo "package-linux: $elf requires glibc above $max_glibc: ${bad[*]}" >&2
+    grep -E 'Name: GLIBC_|File: libc\.so' <<< "$elf_info" >&2 || true
+    return 1
+  fi
+  echo "package-linux: $elf glibc ok (max GLIBC_${max_found:-none} <= GLIBC_$max_glibc, no libstdc++.so.6)" >&2
+}
+
+if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ]; then
+  check_elf_glibc "$root/usr/bin/$slug" "$OPENCODE_RUNE_MAX_GLIBC"
+fi
+office_out=$("$root/usr/bin/$slug" --office-check 2>&1) || {
   echo "package-linux: staged --office-check failed: $office_out" >&2
   exit 1
 }
@@ -57,13 +103,15 @@ echo "package-linux: $office_out" >&2
 cli_rpm_files=""
 if [ "${OPENCODE_RUNE_BUNDLE_CLI:-0}" = "1" ]; then
   bash "$repo_root/scripts/guardrails/run-js.sh" "$repo_root/scripts/fetch-cli.mjs" \
-    --target "linux-$arch" --dest "$root/usr/share/shuvcode-rune" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
-  cli_rpm_files=$'/usr/share/shuvcode-rune/opencode-cli\n/usr/share/shuvcode-rune/opencode-cli.version'
+    --target "linux-$arch" --dest "$root/usr/share/$slug" --channel "$OPENCODE_RUNE_BUILD_CHANNEL"
+  if [ -n "${OPENCODE_RUNE_MAX_GLIBC:-}" ] && [ -f "$root/usr/share/$slug/opencode-cli" ]; then
+    check_elf_glibc "$root/usr/share/$slug/opencode-cli" "$OPENCODE_RUNE_MAX_GLIBC"
+  fi
+  cli_rpm_files=$'/usr/share/'$slug$'/opencode-cli\n/usr/share/'$slug$'/opencode-cli.version'
 fi
-icon_assets="$(dirname "$0")/../assets/icon"
 icon_rpm_files=""
 for size in 16 22 24 32 48 64 128 256; do
-  rel="$icon_dir/${size}x${size}/apps/shuvcode-rune.png"
+  rel="$icon_dir/${size}x${size}/apps/$slug.png"
   install -Dm644 "$icon_assets/linux/${size}.png" "$root/usr/$rel"
   icon_rpm_files+=$'\n'"/usr/$rel"
 done
@@ -75,9 +123,9 @@ install -Dm644 "$repo_root/THIRD_PARTY_NOTICES.md" "$root/usr/$doc/THIRD_PARTY_N
 # Ubuntu 24.04+ restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`).
 # Ship an AppArmor 4.0 profile (loaded in postinst only when apparmor_parser supports abi/4.0,
 # matching official Electron's .deb template) so Chromium's Linux sandbox works without --no-sandbox.
-apparmor_src=share/shuvcode-rune/apparmor-profile
-mkdir -p "$root/usr/share/shuvcode-rune"
-cat > "$root/usr/$apparmor_src" <<'EOF'
+apparmor_src=share/$slug/apparmor-profile
+mkdir -p "$root/usr/share/$slug"
+cat > "$root/usr/$apparmor_src" <<EOF
 abi <abi/4.0>,
 include <tunables/global>
 
@@ -90,24 +138,25 @@ profile shuvcode-rune-browser-engine "@{HOME}/.local/state/co.anomaly.opencode/b
 EOF
 chmod 0644 "$root/usr/$apparmor_src"
 mkdir -p "$root/usr/share/applications"
+# Use the absolute /usr/bin/$slug path so a standalone CLI earlier on PATH cannot shadow GUI
+# launches or URL-scheme dispatches from .deb/.rpm desktop entries.
 cat > "$root/usr/$desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Shuvcode (Rune)
-Exec=shuvcode-rune %u
-Icon=shuvcode-rune
-StartupWMClass=shuvcode-rune
+Exec=/usr/bin/$slug %u
+Icon=$slug
+StartupWMClass=$wm_class
 Categories=Development;
 Terminal=false
 MimeType=x-scheme-handler/$scheme;
 EOF
-
 # Type 2 AppImage: a pinned architecture-specific runtime followed by the AppDir as squashfs.
 # Reuse a verified cached runtime if present; otherwise retry across the release URL and the GitHub
 # REST API asset endpoint (curl's built-in --retry ignores non-standard status codes like HTTP 618).
 fetch_appimage_runtime() {
   local dest=$1
-  local cache_file=${OPENCODE_RUNE_APPIMAGE_RUNTIME:-"${XDG_CACHE_HOME:-$HOME/.cache}/shuvcode-rune/appimage-runtime/20251108/runtime-$machine"}
+  local cache_file=${OPENCODE_RUNE_APPIMAGE_RUNTIME:-"${XDG_CACHE_HOME:-$HOME/.cache}/$slug/appimage-runtime/20251108/runtime-$machine"}
   if [[ -f "$cache_file" ]] && echo "$runtime_sha  $cache_file" | sha256sum --check --status 2>/dev/null; then
     cp "$cache_file" "$dest"
     return 0
@@ -171,10 +220,13 @@ fetch_appimage_runtime "$work/runtime"
 echo "$runtime_sha  $work/runtime" | sha256sum --check --status
 mkdir "$work/AppDir"
 cp -al "$root/usr" "$work/AppDir/"
-ln -s usr/bin/shuvcode-rune "$work/AppDir/AppRun"
-ln -s "usr/$icon" "$work/AppDir/shuvcode-rune.png"
+# Break the hardlink from $root/usr/$desktop so AppImage keeps a relative Exec while .deb/.rpm keep /usr/bin/$slug.
+rm -f "$work/AppDir/usr/$desktop"
+sed "s|^Exec=/usr/bin/$slug |Exec=$slug |" "$root/usr/$desktop" > "$work/AppDir/usr/$desktop"
+ln -s "usr/bin/$slug" "$work/AppDir/AppRun"
+ln -s "usr/$icon" "$work/AppDir/$slug.png"
 ln -s "usr/$icon" "$work/AppDir/.DirIcon"
-ln -s "usr/$desktop" "$work/AppDir/shuvcode-rune.desktop"
+ln -s "usr/$desktop" "$work/AppDir/$wm_class.desktop"
 # Pinned type2-runtime 20251108 links libzstd statically into squashfuse 0.5.2.
 mksquashfs "$work/AppDir" "$work/app.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -no-progress
 cat "$work/runtime" "$work/app.squashfs" > "$stem.AppImage"
@@ -186,23 +238,23 @@ pkg_version=${version/-/\~}
 pkg_version=${pkg_version//-/.}
 mkdir -p "$work/rpm"
 cat > "$work/app.spec" <<EOF
-%global __provides_exclude_from ^/usr/lib/shuvcode-rune/.*$
-Name: shuvcode-rune
+%global __provides_exclude_from ^/usr/lib/$slug/.*$
+Name: $slug
 Version: $pkg_version
 Release: 1
-Summary: Shuvcode (Rune) desktop client
+Summary: $app_name desktop client
 License: MIT
-Requires: libxkbcommon, fontconfig
+Requires: libxkbcommon.so.0()(64bit), libfontconfig.so.1()(64bit), libasound.so.2()(64bit), libnss3.so()(64bit), libnspr4.so()(64bit), libatk-1.0.so.0()(64bit), libatk-bridge-2.0.so.0()(64bit), libcups.so.2()(64bit), libdrm.so.2()(64bit), libdbus-1.so.3()(64bit), libXcomposite.so.1()(64bit), libXdamage.so.1()(64bit), libXfixes.so.3()(64bit), libXrandr.so.2()(64bit), libgbm.so.1()(64bit), libpango-1.0.so.0()(64bit), libcairo.so.2()(64bit)
 
 %description
-Shuvcode (Rune) native desktop client.
+$app_name native desktop client.
 
 %install
 mkdir -p "%{buildroot}"
 cp -a "$root/usr" "%{buildroot}/"
 
 %files
-/usr/bin/shuvcode-rune
+/usr/bin/$slug
 $icon_rpm_files
 /usr/$desktop
 /usr/$doc/LICENSE
@@ -252,9 +304,9 @@ EOF
 rpmbuild -bb --define "_topdir $work/rpm" --define 'debug_package %{nil}' --define '__strip /bin/true' --define '_binary_payload w19T0.zstdio' "$work/app.spec"
 cp "$work/rpm/RPMS/$machine/"*.rpm "$stem.rpm"
 [[ $(rpm -qp --qf '%{PAYLOADCOMPRESSOR}' "$stem.rpm") == zstd ]]
-rpm -qp --list "$stem.rpm" | grep -Fx /usr/bin/shuvcode-rune
+rpm -qp --list "$stem.rpm" | grep -Fx "/usr/bin/$slug"
 for size in 16 22 24 32 48 64 128 256 512; do
-  rpm -qp --list "$stem.rpm" | grep -Fx "/usr/$icon_dir/${size}x${size}/apps/shuvcode-rune.png"
+  rpm -qp --list "$stem.rpm" | grep -Fx "/usr/$icon_dir/${size}x${size}/apps/$slug.png"
 done
 mkdir "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<EOF
@@ -262,16 +314,16 @@ Package: shuvcode-rune
 Version: $pkg_version
 Architecture: $deb_arch
 Maintainer: shuv <shuv@shuv.dev>
-Depends: libc6, libgcc-s1, libstdc++6, libasound2, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6
-Description: Shuvcode (Rune) native desktop client
+Depends: libc6, libgcc-s1, libstdc++6, libasound2t64 | libasound2, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libnss3, libnspr4, libatk1.0-0t64 | libatk1.0-0, libatk-bridge2.0-0t64 | libatk-bridge2.0-0, libcups2t64 | libcups2, libdrm2, libdbus-1-3, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libgbm1, libpango-1.0-0, libcairo2
+Description: $app_name native desktop client
 EOF
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "${1:-}" = "configure" ]; then
-  if command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1; then
-    SRC=/usr/share/shuvcode-rune/apparmor-profile
-    DST=/etc/apparmor.d/shuvcode-rune-browser-engine
+  SRC=/usr/share/@SLUG@/apparmor-profile
+  DST=/etc/apparmor.d/shuvcode-rune-browser-engine
+  if [ -f "$SRC" ] && command -v apparmor_status >/dev/null 2>&1 && apparmor_status --enabled >/dev/null 2>&1; then
     if command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser --skip-kernel-load --debug "$SRC" >/dev/null 2>&1; then
       install -Dm644 "$SRC" "$DST"
       if ! { [ -x /usr/bin/ischroot ] && /usr/bin/ischroot; }; then
@@ -279,6 +331,8 @@ if [ "${1:-}" = "configure" ]; then
       fi
     fi
   fi
+fi
+if [ "${1:-}" = "configure" ]; then
   # The desktop file's scheme and hicolor icons, known to the desktop at once.
   if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q /usr/share/applications || true; fi
   if [ -d /usr/share/icons/hicolor ]; then
@@ -313,15 +367,29 @@ if [ "${1:-}" = "remove" ] || [ "${1:-}" = "purge" ]; then
   fi
 fi
 EOF
+sed -i "s|@SLUG@|$slug|g" "$root/DEBIAN/postinst"
 chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
-dpkg-deb -Zzstd -z19 --root-owner-group --build "$root" "$stem.deb"
+# Use xz (not zstd): Debian 12 ships dpkg 1.21.22 which rejects zstd-compressed .deb archives.
+dpkg-deb -Zxz --root-owner-group --build "$root" "$stem.deb"
+deb_members=$(ar t "$stem.deb")
+[ -n "$deb_members" ] || {
+  echo "package-linux: ar t $stem.deb returned no archive members" >&2
+  exit 1
+}
+if printf '%s\n' "$deb_members" | grep -Eq '\.zst$'; then
+  echo "package-linux: $stem.deb unexpectedly contains a .zst member (breaks Debian 12 dpkg):" >&2
+  printf '%s\n' "$deb_members" >&2
+  exit 1
+fi
 dpkg-deb --extract "$stem.deb" "$work/installed"
-[[ $("$work/installed/usr/bin/shuvcode-rune" --version) == "$expected" ]]
+[[ $("$work/installed/usr/bin/$slug" --version) == "$expected" ]]
+[[ $(dpkg-deb --field "$stem.deb" Package) == "$slug" ]]
 # The installed desktop file takes a link, matches the window's app_id/WM_CLASS, and ships hicolor icons.
-grep -Fxq "Exec=shuvcode-rune %u" "$work/installed/usr/$desktop"
-grep -Fxq "Icon=shuvcode-rune" "$work/installed/usr/$desktop"
-grep -Fxq "StartupWMClass=shuvcode-rune" "$work/installed/usr/$desktop"
+grep -Fxq "Exec=/usr/bin/$slug %u" "$work/installed/usr/$desktop"
+grep -Fxq "Icon=$slug" "$work/installed/usr/$desktop"
+grep -Fxq "StartupWMClass=$wm_class" "$work/installed/usr/$desktop"
+grep -Fxq "Name=$app_name" "$work/installed/usr/$desktop"
 grep -Fxq "MimeType=x-scheme-handler/$scheme;" "$work/installed/usr/$desktop"
 for size in 16 22 24 32 48 64 128 256 512; do
-  [[ -f "$work/installed/usr/$icon_dir/${size}x${size}/apps/shuvcode-rune.png" ]]
+  [[ -f "$work/installed/usr/$icon_dir/${size}x${size}/apps/$slug.png" ]]
 done

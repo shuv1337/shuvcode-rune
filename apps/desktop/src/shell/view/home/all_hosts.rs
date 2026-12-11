@@ -160,7 +160,7 @@ fn stamp(s: &App) -> u64 {
     let mut h = DefaultHasher::new();
     crate::servers::runtime::active(s).hash(&mut h);
     (
-        (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+        crate::session_cost::sessions_structural_version_cell(Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
         (Tracked::id(&s.projects), Tracked::version(&s.projects)),
         (Tracked::id(&s.recent_page), Tracked::version(&s.recent_page)),
         (Tracked::id(&s.running), Tracked::version(&s.running)),
@@ -204,7 +204,7 @@ fn collect(server: &ServerKey, host: &str, data: HostData<'_>, out: &mut Vec<Row
     let mut roots: Vec<(&SessionInfo, i64)> = data
         .sessions
         .iter()
-        .filter(|ses| ses.parent.is_none() && ses.archived.is_none() && !super::list::is_automation(&ses.title))
+        .filter(|ses| ses.parent.is_none() && ses.archived().is_none() && !super::list::is_automation(&ses.title))
         .map(|ses| (ses, data.recent.active_ms(ses)))
         .collect();
     roots.sort_by_key(|(_, ms)| Reverse(*ms));

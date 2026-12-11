@@ -50,7 +50,7 @@ fn data(d: &ServerData) -> HostData<'_> {
 fn stamp(d: &ServerData) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (
-        (Tracked::id(&d.sessions), Tracked::version(&d.sessions)),
+        crate::session_cost::sessions_structural_version_cell(Tracked::id(&d.sessions), Tracked::version(&d.sessions)),
         (Tracked::id(&d.projects), Tracked::version(&d.projects)),
         (Tracked::id(&d.recent_page), Tracked::version(&d.recent_page)),
         (Tracked::id(&d.running), Tracked::version(&d.running)),

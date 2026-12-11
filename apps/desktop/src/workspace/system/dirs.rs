@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | The app's database (`opencode.sqlite`: settings, windows, tabs, drafts, prompt history) | `~/Library/Application Support/rune-opencode` | `%APPDATA%\rune-opencode` |
 //! | Caches (Office fonts, updates) | `~/Library/Caches/rune-opencode` | `%LOCALAPPDATA%\rune-opencode\Cache` |
-//! | Motion log, historical `perf/` logs | `~/Library/Logs/opencode-rune` | `%LOCALAPPDATA%\rune-opencode\Logs` |
+//! | Motion log, historical `perf/` logs | `~/Library/Logs/opencode-rune` (`opencode-rune.stable`, `.beta`, `.pr-<N>`, `.debug` on those channels) | `%LOCALAPPDATA%\rune-opencode\Logs` |
 //! | Update downloads and records | `~/Library/Caches/<team bundle id>/Updates` | `%LOCALAPPDATA%\rune-opencode\Cache\Updates` |
 //! | Browser engine: installed versions, browser profiles (shared with every app with a browser pane) | `~/Library/Application Support/co.anomaly.opencode` | `%LOCALAPPDATA%\co.anomaly.opencode` |
 //!
@@ -87,10 +87,13 @@ pub fn cache() -> Option<PathBuf> {
 }
 
 /// The log folder: the motion log (and any historical `perf/` logs), what Export logs packs.
-/// macOS keeps the folder it always had.
+/// macOS keeps the folder it always had on dev (and under `RUNE_DIRS_ROOT`); each other channel's
+/// app id (`stable`, `beta`, `pr-<N>`, `debug`) names its own beside it, so two running channels
+/// never share one `motion.jsonl`.
 pub fn logs() -> Option<PathBuf> {
     let app = app()?;
-    Some(if cfg!(target_os = "macos") { app.sibling("shuvcode-rune").logs().to_owned() } else { app.logs().to_owned() })
+    // shuv1337 fork: the app ID is already the isolated log folder ID on all platforms.
+    Some(app.logs().to_owned())
 }
 
 /// The motion log (`motion.jsonl`).
@@ -103,12 +106,19 @@ pub fn motion_log() -> Option<PathBuf> {
 /// elsewhere.
 pub fn updates() -> Option<PathBuf> {
     let app = app()?;
-    let bundle = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
-        Some(c @ ("stable" | "beta")) => format!("dev.shuv.shuvcode-rune.{c}"),
-        _ => "dev.shuv.shuvcode-rune".to_owned(),
+    #[cfg(target_os = "macos")]
+    let cache = {
+        // shuv1337 fork: never share the upstream updater's cache.
+        let bundle = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
+            Some("stable") => "dev.shuv.shuvcode-rune.stable",
+            Some("beta") => "dev.shuv.shuvcode-rune.beta",
+            _ => "dev.shuv.shuvcode-rune",
+        };
+        app.sibling(bundle).cache().join("Updates")
     };
-    let cache = if cfg!(target_os = "macos") { app.sibling(&bundle).cache().to_owned() } else { app.cache().to_owned() };
-    Some(cache.join("Updates"))
+    #[cfg(not(target_os = "macos"))]
+    let cache = app.cache().join("Updates");
+    Some(cache)
 }
 
 /// OpenCode Desktop's Electron `userData` folders in deterministic channel priority order
@@ -169,7 +179,7 @@ impl App {
     /// fixture's, in a fixture run) for the app's own server, another's as it reported it
     /// (`servers::health::home`), else the folder as it is (`previewPath`, `tab-nav.tsx:146-155`).
     pub(crate) fn tilde(&self, server: &opencode_kit::servers::ServerKey, dir: &str) -> String {
-        if server.is_sidecar() {
+        if crate::servers::runtime::is_local_sidecar(server) {
             return opencode_kit::path::tilde(dir, &self.home);
         }
         crate::servers::health::home(server).map_or_else(|| dir.to_owned(), |home| opencode_kit::path::tilde(dir, &home))

@@ -199,12 +199,7 @@ fn apply_render_effect(
     if effect == RenderModeEffect::None {
         return None;
     }
-    #[cfg(target_os = "linux")]
-    {
-        t.shown = visible;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = visible;
+    t.shown = visible;
 
     match effect {
         RenderModeEffect::None => None,
@@ -237,10 +232,11 @@ fn apply_render_effect(
                 );
             }
             t.awake.store(true, Ordering::Release);
+            let base = crate::input_fps::pane_fps(id);
             let fps = if crate::input_fps::is_boosted(id) {
-                crate::input_fps::AGENT_INPUT_FPS.max(crate::input_fps::pane_fps())
+                crate::input_fps::AGENT_INPUT_FPS.max(base)
             } else {
-                crate::input_fps::pane_fps()
+                base
             };
             t.host.set_windowless_frame_rate(fps);
             t.host.was_hidden(0);
@@ -354,7 +350,9 @@ impl EngineManager {
         if self.focused_tab == Some(tab_id) {
             self.focused_tab = None;
         }
-        crate::input_fps::clear(tab_id);
+        crate::input_fps::remove_pane(tab_id);
+        #[cfg(target_os = "macos")]
+        crate::handlers::clear_macos_tab_accepted_frame(tab_id);
     }
 
     /// Host-authoritative eviction of a hidden tab's retained GPU snapshot (`HostMsg::DropHiddenFrame`).
