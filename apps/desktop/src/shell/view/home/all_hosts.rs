@@ -204,7 +204,7 @@ fn collect(server: &ServerKey, host: &str, data: HostData<'_>, out: &mut Vec<Row
     let mut roots: Vec<(&SessionInfo, i64)> = data
         .sessions
         .iter()
-        .filter(|ses| ses.parent.is_none() && ses.archived.is_none() && !super::list::is_automation(&ses.title))
+        .filter(|ses| ses.parent.is_none() && ses.archived().is_none() && !super::list::is_automation(&ses.title))
         .map(|ses| (ses, data.recent.active_ms(ses)))
         .collect();
     roots.sort_by_key(|(_, ms)| Reverse(*ms));
