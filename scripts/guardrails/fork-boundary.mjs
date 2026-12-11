@@ -129,7 +129,8 @@ if (sidecar !== null) {
 }
 mustContain("plugins/pairing/app.js", "// shuv1337 fork: never change or start a local OpenCode service", "fork delta: Pairing never changes or starts a local OpenCode service");
 mustNotContain("plugins/pairing/app.js", 'kind: "set-remote"', "fork delta: Pairing setRemote must not dispatch a service change");
-mustContain("plugins/pairing/app.js", 'args: ["service", "get", "remote"]', "fork delta: Pairing runs only the read-only service command");
+mustContain("plugins/pairing/app.js", 'args: [...cli.args, "service", "get", "remote"]', "fork delta: Pairing runs only the read-only service command");
+mustNotContain("plugins/pairing/app.js", 'program: "opencode"', "fork delta: Pairing must not fall back to the official desktop in PATH");
 const localService = read("crates/opencode-kit/src/local_service.rs");
 if (localService !== null) {
   const shuvPaths = [...localService.matchAll(/\.join\("shuvcode"\)/g)];

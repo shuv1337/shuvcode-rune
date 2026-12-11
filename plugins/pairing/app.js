@@ -11,6 +11,7 @@ const service = require("./service");
 const RESULTS_KEPT = 64;
 
 module.exports = plugin.defineApp((ctx) => {
+    const App = ctx.GetService("App");
     const Process = ctx.GetService("Process");
     const Store = ctx.GetService("Store");
     const Contracts = ctx.GetService("Contracts");
@@ -76,9 +77,18 @@ module.exports = plugin.defineApp((ctx) => {
         } else if (effect.type === "read") {
             const attempt = effect.attempt;
             task.spawn(async () => {
-                // The desktop host resolves bare "opencode" to the bundled/staged CLI and its service
-                // environment, matching Desktop's `ctx.cli` (`packages/gui-plugins/src/pairing/main.ts:76-81`).
-                const out = await Process.RunAsync({ program: "opencode", args: ["service", "get", "remote"], timeout: effect.timeout });
+                // shuv1337 fork: a bare `opencode` can launch the official Linux desktop when
+                // CLI resolution finds no standalone CLI. Use only the host-resolved command.
+                const cli = App.CliCommand();
+                if (!cli) {
+                    dispatch({ type: "failed", attempt, message: "OpenCode CLI not found" });
+                    return;
+                }
+                const out = await Process.RunAsync({
+                    program: cli.program,
+                    args: [...cli.args, "service", "get", "remote"],
+                    timeout: effect.timeout,
+                });
                 if (out.ok) {
                     dispatch({ type: "succeeded", attempt, stdout: (out.stdout || "").trim() });
                     return;
