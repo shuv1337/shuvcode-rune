@@ -120,10 +120,10 @@ mustContain("plugins/pairing/app.js", "// shuv1337 fork: never change or start a
 mustNotContain("plugins/pairing/app.js", 'kind: "set-remote"', "fork delta: Pairing setRemote must not dispatch a service change");
 const localService = read("crates/opencode-kit/src/local_service.rs");
 if (localService !== null) {
-  const shuvIdx = localService.indexOf('.join("shuvcode")');
+  const shuvPaths = [...localService.matchAll(/\.join\("shuvcode"\)/g)];
   const ocIdx = localService.indexOf('.join("opencode")');
-  if (shuvIdx === -1 || ocIdx === -1 || shuvIdx > ocIdx) {
-    errors.push("crates/opencode-kit/src/local_service.rs: must check shuvcode/service.json before opencode/service.json");
+  if (shuvPaths.length !== 2 || ocIdx === -1 || shuvPaths.some((path) => path.index > ocIdx)) {
+    errors.push("crates/opencode-kit/src/local_service.rs: both shuvcode/service.json paths must precede opencode/service.json");
   }
   if (!localService.includes("let svc_port = local_port(&svc.base)?;")) {
     errors.push("crates/opencode-kit/src/local_service.rs: password port aliases must require a loopback service base");

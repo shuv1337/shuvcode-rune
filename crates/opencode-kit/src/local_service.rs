@@ -72,9 +72,9 @@ fn candidate_paths(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     // shuv1337 fork: our local shuvcode service registers under `shuvcode/`, ahead of OpenCode's.
     [
         xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("shuvcode").join(registration)),
+        xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("shuvcode").join("service.json")),
         xdg("XDG_STATE_HOME", &[".local", "state"]).map(|d| d.join("opencode").join(registration)),
         set("OPENCODE_CONFIG_DIR").map(|d| d.join("service.json")),
-        xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("shuvcode").join("service.json")),
         xdg("XDG_CONFIG_HOME", &[".config"]).map(|d| d.join("opencode").join("service.json")),
     ]
     .into_iter()
