@@ -122,12 +122,12 @@ impl crate::BrowserHost {
         const UNSUPPORTED_MSG: &str = if STABLE {
             "The browser isn't available on this platform yet in OpenCode"
         } else {
-            "The browser isn't available on this platform yet in OpenCode (Rune)"
+            "The browser isn't available on this platform yet"
         };
         const NOT_INSTALLED_MSG: &str = if STABLE {
             "Browser engine isn't installed yet in OpenCode"
         } else {
-            "Browser engine isn't installed yet in OpenCode (Rune)"
+            "The browser engine isn't installed yet"
         };
         match self.status() {
             EngineStatus::Ready => None,

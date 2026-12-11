@@ -60,6 +60,21 @@ APP_NAME=${OPENCODE_RUNE_APP_NAME:-Shuvcode (Rune)}
 BUNDLE_ID=${OPENCODE_RUNE_BUNDLE_ID:-dev.shuv.shuvcode-rune}
 ICON_PATH=${OPENCODE_RUNE_ICON:-$DEFAULT_ICON}
 URL_SCHEME=${OPENCODE_RUNE_URL_SCHEME:-shuvcode-rune}
+case "$OPENCODE_RUNE_BUILD_CHANNEL" in
+  stable | beta)
+    if [ -z "${OPENCODE_RUNE_APP_NAME:-}" ]; then
+      case "$OPENCODE_RUNE_BUILD_CHANNEL" in stable) APP_NAME="$APP_NAME Stable" ;; beta) APP_NAME="$APP_NAME Beta" ;; esac
+    fi
+    if [ -z "${OPENCODE_RUNE_BUNDLE_ID:-}" ]; then BUNDLE_ID="$BUNDLE_ID.$OPENCODE_RUNE_BUILD_CHANNEL"; fi
+    if [ -z "${OPENCODE_RUNE_URL_SCHEME:-}" ]; then URL_SCHEME="$URL_SCHEME-$OPENCODE_RUNE_BUILD_CHANNEL"; fi
+    ;;
+  local)
+    if [ -z "${OPENCODE_RUNE_BUNDLE_ID:-}" ]; then BUNDLE_ID="$BUNDLE_ID.dev"; fi
+    if [ -z "${OPENCODE_RUNE_URL_SCHEME:-}" ]; then URL_SCHEME="$URL_SCHEME-dev"; fi
+    ;;
+esac
+export OPENCODE_RUNE_BUNDLE_ID="$BUNDLE_ID" OPENCODE_RUNE_URL_SCHEME="$URL_SCHEME"
+export OPENCODE_RUNE_WINDOW_TITLE="${OPENCODE_RUNE_WINDOW_TITLE:-$APP_NAME}"
 PROFILE=${OPENCODE_RUNE_PROFILE:-release}
 # A pull request from a branch with "thin-build" in its name is built as the dev channel builds
 # (release-thin), so a change can be sized and timed as that channel ships it.

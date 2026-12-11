@@ -160,7 +160,7 @@ fn stamp(s: &App) -> u64 {
     let mut h = DefaultHasher::new();
     crate::servers::runtime::active(s).hash(&mut h);
     (
-        (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+        crate::session_cost::sessions_structural_version_cell(Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
         (Tracked::id(&s.projects), Tracked::version(&s.projects)),
         (Tracked::id(&s.recent_page), Tracked::version(&s.recent_page)),
         (Tracked::id(&s.running), Tracked::version(&s.running)),

@@ -28,7 +28,7 @@ const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
 const UNSUPPORTED: &str = if STABLE {
     "The browser isn't available on this platform yet in OpenCode"
 } else {
-    "The browser isn't available on this platform yet in OpenCode (Rune)"
+    "The browser isn't available on this platform yet in Shuvcode (Rune)"
 };
 
 struct WebBrowserHost;

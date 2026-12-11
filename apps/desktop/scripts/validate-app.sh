@@ -13,6 +13,19 @@ channel=$3
 expected_name=${OPENCODE_RUNE_APP_NAME:-Shuvcode (Rune)}
 expected_id=${OPENCODE_RUNE_BUNDLE_ID:-dev.shuv.shuvcode-rune}
 expected_scheme=${OPENCODE_RUNE_URL_SCHEME:-shuvcode-rune}
+case "$channel" in
+  stable | beta)
+    if [ -z "${OPENCODE_RUNE_APP_NAME:-}" ]; then
+      case "$channel" in stable) expected_name="$expected_name Stable" ;; beta) expected_name="$expected_name Beta" ;; esac
+    fi
+    if [ -z "${OPENCODE_RUNE_BUNDLE_ID:-}" ]; then expected_id="$expected_id.$channel"; fi
+    if [ -z "${OPENCODE_RUNE_URL_SCHEME:-}" ]; then expected_scheme="$expected_scheme-$channel"; fi
+    ;;
+  local)
+    if [ -z "${OPENCODE_RUNE_BUNDLE_ID:-}" ]; then expected_id="$expected_id.dev"; fi
+    if [ -z "${OPENCODE_RUNE_URL_SCHEME:-}" ]; then expected_scheme="$expected_scheme-dev"; fi
+    ;;
+esac
 team_id=${SEER_TEAM_ID:?Set SEER_TEAM_ID to the Apple Developer signing team}
 plist="$bundle/Contents/Info.plist"
 

@@ -44,9 +44,9 @@ pub fn write_entry(p: &Product, root: &Path, size_kb: u32) -> Result<(), String>
     Ok(())
 }
 
-/// The production ID, the Rune dev ID, or a suffixed Rune build (including older stable builds).
+/// shuv1337 fork: the official production ID is outside the fork's install family.
 fn in_family(name: &str) -> bool {
-    name == STABLE_ID || name.strip_prefix(FAMILY).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    name.strip_prefix(FAMILY).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// The uninstall entry keys for other builds installed for the user.
@@ -167,7 +167,7 @@ pub fn hand_back_opencode() -> Option<String> {
     CURRENT_USER.remove_tree(&path).ok()?;
     let (target, written) = match stable_exe {
         Some(exe) => {
-            let ok = write_scheme(OPENCODE_SCHEME, crate::default_name(Some("stable")), &exe).is_ok();
+            let ok = write_scheme(OPENCODE_SCHEME, "OpenCode", &exe).is_ok();
             (exe, ok)
         }
         None => {

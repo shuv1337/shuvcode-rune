@@ -29,12 +29,12 @@ const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
 pub(crate) const FEEDBACK_URL: &str = if STABLE {
     "https://github.com/anomalyco/opencode/issues/new?template=feature-request.yml"
 } else {
-    "https://github.com/anomalyco/opencode-rune/issues/new?labels=enhancement"
+    "https://github.com/shuv1337/shuvcode-rune/issues/new?labels=enhancement"
 };
 pub(crate) const BUG_URL: &str = if STABLE {
     "https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml"
 } else {
-    "https://github.com/anomalyco/opencode-rune/issues/new?labels=bug"
+    "https://github.com/shuv1337/shuvcode-rune/issues/new?labels=bug"
 };
 
 /// What an item does.

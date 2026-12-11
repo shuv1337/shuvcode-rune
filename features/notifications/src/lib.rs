@@ -397,7 +397,8 @@ pub fn identify(product: &win_install::Product, headless: bool) {
     }
     #[cfg(target_os = "linux")]
     {
-        let entry = if matches!(option_env!("OPENCODE_RUNE_BUILD_CHANNEL"), Some("stable")) { win_install::STABLE_ID } else { "opencode-rune" };
+        // shuv1337 fork: match package-linux.sh and the window's app ID on every channel.
+        let entry = "shuvcode-rune";
         if let Err(e) = rune_notify::register(&rune_notify::Identity::new(entry, product.name())) {
             eprintln!("notifications: {e}");
         }
