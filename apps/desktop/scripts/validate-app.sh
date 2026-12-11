@@ -79,7 +79,7 @@ printf '%s\n' "$signature" | grep -Eq 'flags=.*runtime' || fail "not signed with
 entitlements=$(codesign -d --entitlements - "$bundle" 2>/dev/null)
 printf '%s\n' "$entitlements" | grep -Fq 'com.apple.security.device.audio-input' || fail "microphone entitlement is missing"
 if printf '%s\n' "$entitlements" | grep -Fq 'com.apple.security.app-sandbox'; then
-  fail "OpenCode (Rune) must not be sandboxed"
+  fail "Shuvcode (Rune) must not be sandboxed"
 fi
 
 echo "$bundle"

@@ -149,6 +149,11 @@ fn uninstall(a: &Args) -> i32 {
         }
         return 1;
     }
+    // shuv1337 fork: upgrade older registered installs' receipts before removing their registry entry.
+    if !win_install::has_shuvcode_receipt(&root) && let Err(why) = win_install::write_receipt(&root) {
+        a.log(&format!("couldn't mark this Shuvcode install for cleanup: {why}"));
+        return 1;
+    }
     let started = rune::time::Instant::now();
     for line in win_install::unregister(&p, &root) {
         a.log(&line);
@@ -196,12 +201,16 @@ fn start_cleanup(root: &Path, caches: bool, delete_data: bool, log: Option<&Path
 }
 
 fn cleanup(a: &Args) -> i32 {
-    // Anyone can start this with any `--root`: it must be an install folder of the app.
+    wait_for_exit(a.wait);
     if let Err(why) = check_root(&a.root) {
         a.log(&format!("{} isn't an install folder ({why}); nothing removed", a.root.display()));
         return 2;
     }
-    wait_for_exit(a.wait);
+    // shuv1337 fork: the executable name alone also matches official Rune installs.
+    if !win_install::has_shuvcode_receipt(&a.root) {
+        a.log(&format!("{} has no Shuvcode install receipt; nothing removed", a.root.display()));
+        return 2;
+    }
     let plan = plan(&a.root, a.caches, a.delete_data);
     for why in &plan.kept {
         a.log(&format!("kept the app's data: {why}"));

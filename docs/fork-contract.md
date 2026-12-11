@@ -104,12 +104,15 @@ and merges cleanly with `upstream/dev`:
 Keep the fork overlay minimal and clearly marked with `// shuv1337 fork:`
 comments so every `upstream/dev` merge is predictable:
 
-1. **Never install or start a local OpenCode server** (`ae901e7d`):
+1. **Never install, start, or stop a local OpenCode server** (`ae901e7d`):
    - `apps/desktop/src/workspace/servers/sidecar/mod.rs`: `sidecar::managed()`
-     always returns `false`.
+     always returns `false`. Disable and quit must check it before looking up
+     a registration to stop. The local-server setting only hides or shows the
+     app's connection, and Pairing only reads the service's remote setting.
    - `apps/desktop/scripts/build-app.sh`, `apps/desktop/scripts/package-linux.sh`, and
      `apps/installer/scripts/package.ps1`: `OPENCODE_RUNE_BUNDLE_CLI` defaults
-     to `0`.
+     to `0`. On Linux, look for the opt-in packaged CLI under
+     `<prefix>/share/shuvcode-rune`, separate from standalone CLIs and other apps.
 2. **Discover local `shuvcode` service first, including Tailscale addresses**
    (`bc4aee54`):
    - `crates/opencode-kit/src/local_service.rs`: reads
@@ -126,6 +129,10 @@ comments so every `upstream/dev` merge is predictable:
    - Window title, bundle ID, URL scheme, Linux `.desktop`/`WM_CLASS`/package,
      and `shuvcode-rune` app data/config/cache/log directories so
      `Shuvcode (Rune)` can coexist cleanly beside `OpenCode (Rune)`.
+   - Linux release artifacts use `Shuvcode-Rune-<version>-linux-<arch>`.
+     Windows setup protects registered upstream Rune roots from overlap.
+     Uninstall enumerates only Shuvcode registrations, and its detached cleanup
+     requires a Shuvcode install receipt bound to the target root.
 5. **Bundled S2Code Dark theme as the default**:
    - `apps/desktop/assets/shuvcode-themes.json`: the fork's own themes in
      `themes.json`'s shape, kept out of `themes.json` so upstream can keep

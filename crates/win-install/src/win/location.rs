@@ -155,7 +155,7 @@ fn check_stable_contents(root: &Path) -> Result<(), String> {
 /// Refuse installing into or overlapping another channel's live install
 /// (including a live Electron production install when installing a non-stable channel).
 fn owned_by_other_channel(p: &Product, root: &Path) -> bool {
-    let other_rune = registry::other_entries(p).into_iter().any(|id| {
+    let other_rune = registry::protected_entries(p).into_iter().any(|id| {
         let Some(loc) = registry::entry_root(&id) else {
             return false;
         };

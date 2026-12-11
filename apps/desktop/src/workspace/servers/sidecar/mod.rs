@@ -88,7 +88,7 @@ fn wake_all() {
 /// explicit --server, OPENCODE_SERVER_URL, --no-local-server / disabled local server, --fixture,
 /// or --demo).
 pub fn managed() -> bool {
-    // shuv1337 fork: connect only to already-running servers; never install or start a local one.
+    // shuv1337 fork: connect only to already-running servers; never install, start, or stop one.
     false
 }
 
@@ -125,6 +125,10 @@ pub fn start() {
 /// Cancels any in-flight local service startup and stops the managed local background service
 /// off the UI thread. Never stops a reused development server.
 pub fn disable() {
+    // shuv1337 fork: hiding the local connection must never stop an independently run service.
+    if !managed() {
+        return;
+    }
     if let Some(m) = MANAGER.get() {
         let mut replies_err: Vec<(mpsc::Sender<WaiterReply>, String)> = Vec::new();
         let notice_changed = {

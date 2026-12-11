@@ -19,23 +19,9 @@ const KEY: &str = "app-menu";
 /// The menu's width (`.desktop-app-menu`).
 const W: f32 = 160.0;
 
-/// Help › Share feedback and Report a bug. Unlike Desktop (`packages/app/src/shell/commands/desktop-menu.ts`),
-/// a dev build sends them to this repo; stable's go to `anomalyco/opencode`, where Desktop's do (its
-/// `template=` names use `_`, but the repo's templates are `feature-request.yml` and `bug-report.yml`).
-const STABLE: bool = match option_env!("OPENCODE_RUNE_BUILD_CHANNEL") {
-    Some(channel) => matches!(channel.as_bytes(), b"stable"),
-    None => false,
-};
-pub(crate) const FEEDBACK_URL: &str = if STABLE {
-    "https://github.com/anomalyco/opencode/issues/new?template=feature-request.yml"
-} else {
-    "https://github.com/shuv1337/shuvcode-rune/issues/new?labels=enhancement"
-};
-pub(crate) const BUG_URL: &str = if STABLE {
-    "https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml"
-} else {
-    "https://github.com/shuv1337/shuvcode-rune/issues/new?labels=bug"
-};
+/// shuv1337 fork: Help sends feedback and bug reports to the fork on every channel.
+pub(crate) const FEEDBACK_URL: &str = "https://github.com/shuv1337/shuvcode-rune/issues/new?labels=enhancement";
+pub(crate) const BUG_URL: &str = "https://github.com/shuv1337/shuvcode-rune/issues/new?labels=bug";
 
 /// What an item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

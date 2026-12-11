@@ -312,14 +312,12 @@ fn find_bundled_cli(isolated: bool) -> Option<PathBuf> {
     if let Some(contents) = exe_dir.parent() {
         candidates.push(contents.join("Resources").join(name));
     }
-    candidates.push(exe_dir.join(name));
     #[cfg(target_os = "linux")]
     if let Some(prefix) = exe_dir.parent() {
-        if build_channel() == "stable" {
-            candidates.push(prefix.join("share").join("opencode").join(name));
-        }
-        candidates.push(prefix.join("share").join("opencode-rune").join(name));
+        // shuv1337 fork: prefer our opt-in packaged CLI over an adjacent executable.
+        candidates.push(prefix.join("share").join("shuvcode-rune").join(name));
     }
+    candidates.push(exe_dir.join(name));
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -446,13 +444,14 @@ fn find_system_or_official_cli(env: &BTreeMap<String, String>) -> Option<Vec<Str
         return Some(command_for_path(&found));
     }
 
-    // 3. Official OpenCode Desktop's staged CLI (<official_userData>/cli/<newest>/opencode-cli).
-    if let Some(staged) = find_official_staged_cli() {
-        return Some(command_for_path(&staged));
+    // shuv1337 fork: Linux keeps standalone CLIs but never falls back to another app's CLI.
+    #[cfg(target_os = "linux")]
+    { None }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Official OpenCode Desktop's staged CLI, then its bundled app resources.
+        find_official_staged_cli().or_else(find_official_app_cli).map(|p| command_for_path(&p))
     }
-
-    // 4. Official OpenCode Desktop's bundled app resources.
-    find_official_app_cli().map(|p| command_for_path(&p))
 }
 
 /// The desktop app's own executable, or the packaged desktop's `<prefix>/bin/opencode` (the Linux
@@ -518,6 +517,7 @@ fn command_for_path(path: &Path) -> Vec<String> {
     vec![s]
 }
 
+#[cfg(not(target_os = "linux"))]
 fn find_official_staged_cli() -> Option<PathBuf> {
     let exe_name = executable_name();
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -539,6 +539,7 @@ fn find_official_staged_cli() -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn find_official_app_cli() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "macos")]
@@ -553,10 +554,6 @@ fn find_official_app_cli() -> Option<PathBuf> {
         for app in ["OpenCode", "OpenCode Beta", "OpenCode Dev"] {
             candidates.push(local.join("Programs").join(app).join("resources").join("opencode-cli.exe"));
         }
-    }
-    #[cfg(target_os = "linux")]
-    for dir in ["/opt/OpenCode", "/opt/OpenCode Beta", "/opt/OpenCode Dev"] {
-        candidates.push(PathBuf::from(dir).join("resources").join("opencode-cli"));
     }
     candidates.into_iter().find(|p| p.is_file())
 }

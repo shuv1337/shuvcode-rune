@@ -17,7 +17,7 @@ mod shortcut;
 
 pub use location::InstallLocation;
 pub use process::{close_running, file_sha256, raw_command_line, running_under};
-pub use receipt::{RECEIPT, has_receipt, installed_by_setup, write_receipt};
+pub use receipt::{RECEIPT, has_receipt, has_shuvcode_receipt, installed_by_setup, write_receipt};
 use scheme::{SchemeWrite, may_write_scheme, same_path};
 
 /// Where the setup installs `p` by default: `%LOCALAPPDATA%\Programs\<folder>`.

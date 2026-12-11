@@ -103,6 +103,8 @@ mustContain("apps/web/pwa/manifest.webmanifest", '"short_name": "Shuvcode"', "ca
 
 // 6. Packaging scripts
 mustContain("apps/desktop/scripts/package-linux.sh", 'expected="shuvcode-rune $version', "canonical Linux --version check");
+mustContain("apps/desktop/scripts/package-linux.sh", 'stem="$out/Shuvcode-Rune-$version-linux-$arch"', "canonical Linux artifact stem");
+mustNotContain("apps/desktop/scripts/package-linux.sh", "OpenCode-Rune-", "retired Linux artifact stem");
 mustContain("apps/desktop/scripts/package-linux.sh", "Name=Shuvcode (Rune)", "canonical Linux .desktop name");
 mustContain("apps/desktop/scripts/package-linux.sh", "Package: shuvcode-rune", "canonical deb package name");
 mustContain("apps/desktop/scripts/package-linux.sh", "OPENCODE_RUNE_BUNDLE_CLI:-0", "fork delta: do not bundle opencode-cli by default");
@@ -112,12 +114,22 @@ mustContain("apps/desktop/scripts/build-app.sh", "OPENCODE_RUNE_BUNDLE_CLI:-0", 
 mustContain("apps/installer/scripts/package.ps1", '$stem = "Shuvcode-Rune-$version-windows-$Arch"', "canonical Windows artifact stem");
 
 // 7. Deliberate fork deltas (sidecar disabled, shuvcode discovery, port 4919, upstream updater disabled)
-const sidecar = read("apps/desktop/src/workspace/servers/sidecar/mod.rs");
+const sidecarPath = "apps/desktop/src/workspace/servers/sidecar/mod.rs";
+const sidecar = read(sidecarPath);
 if (sidecar !== null && !/pub fn managed\(\) -> bool \{\s*(?:\/\/[^\n]*\n\s*)*false\s*\}/.test(sidecar)) {
-  errors.push("apps/desktop/src/workspace/servers/sidecar/mod.rs: sidecar::managed() must unconditionally return false");
+  errors.push(`${sidecarPath}: sidecar::managed() must unconditionally return false`);
+}
+if (sidecar !== null) {
+  if (!/pub fn disable\(\) \{\s*(?:\/\/[^\n]*\n\s*)*if !managed\(\) \{\s*return;\s*\}/.test(sidecar)) {
+    errors.push(`${sidecarPath}: disable() must return before touching an unmanaged service`);
+  }
+  if (!/pub fn shutdown_on_quit\(stop_service: bool\) \{\s*dispose\(\);\s*if !stop_service \|\| !managed\(\) \{\s*return;\s*\}/.test(sidecar)) {
+    errors.push(`${sidecarPath}: shutdown_on_quit() must not stop an unmanaged service`);
+  }
 }
 mustContain("plugins/pairing/app.js", "// shuv1337 fork: never change or start a local OpenCode service", "fork delta: Pairing never changes or starts a local OpenCode service");
 mustNotContain("plugins/pairing/app.js", 'kind: "set-remote"', "fork delta: Pairing setRemote must not dispatch a service change");
+mustContain("plugins/pairing/app.js", 'args: ["service", "get", "remote"]', "fork delta: Pairing runs only the read-only service command");
 const localService = read("crates/opencode-kit/src/local_service.rs");
 if (localService !== null) {
   const shuvPaths = [...localService.matchAll(/\.join\("shuvcode"\)/g)];

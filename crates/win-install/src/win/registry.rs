@@ -46,14 +46,28 @@ pub fn write_entry(p: &Product, root: &Path, size_kb: u32) -> Result<(), String>
 
 /// shuv1337 fork: the official production ID is outside the fork's install family.
 fn in_family(name: &str) -> bool {
-    name.strip_prefix(FAMILY).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    matches_family(name, FAMILY)
+}
+
+fn matches_family(name: &str, family: &str) -> bool {
+    name.get(..family.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+        && (name.len() == family.len() || name.as_bytes().get(family.len()) == Some(&b'.'))
 }
 
 /// The uninstall entry keys for other builds installed for the user.
 pub fn other_entries(p: &Product) -> Vec<String> {
+    sibling_entries(p, in_family)
+}
+
+/// Setup protects upstream Rune installs too, without treating them as Shuvcode installs.
+pub(super) fn protected_entries(p: &Product) -> Vec<String> {
+    sibling_entries(p, |name| in_family(name) || matches_family(name, "anomaly.opencode-rune"))
+}
+
+fn sibling_entries(p: &Product, include: impl Fn(&str) -> bool) -> Vec<String> {
     let Ok(key) = CURRENT_USER.open(UNINSTALL) else { return Vec::new() };
     let Ok(names) = key.keys() else { return Vec::new() };
-    names.filter(|name| name != p.id() && in_family(name)).collect()
+    names.filter(|name| !name.eq_ignore_ascii_case(p.id()) && include(name)).collect()
 }
 
 /// Whether an uninstall entry of any build of the app names `root` as its install location.

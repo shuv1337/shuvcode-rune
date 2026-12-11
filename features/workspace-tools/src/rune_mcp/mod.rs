@@ -1,6 +1,6 @@
 //! Per-folder `rune` client MCP lifecycle, multi-window connection sharing, and session routing.
 //!
-//! OpenCode (Rune) attaches one WebSocket per folder that has the active routed session/draft or
+//! Shuvcode (Rune) attaches one WebSocket per folder that has the active routed session/draft or
 //! an actively busy open tab on the connected server (`name=rune`). Unopened sidebar projects and
 //! idle background tabs are intentionally excluded because holding a client MCP WebSocket for a
 //! directory boots its server location (plugins, file watchers, and configured stdio MCP servers)
@@ -36,7 +36,7 @@ pub use self::sync::sync_window;
 use self::sync::Registration;
 
 pub const MCP_NAME: &str = "rune";
-pub const SESSION_NOT_OPEN_ERROR: &str = "This session isn't open in OpenCode (Rune)";
+pub const SESSION_NOT_OPEN_ERROR: &str = "This session isn't open in Shuvcode (Rune)";
 pub const REMOTE_BROWSER_MCP_ERROR: &str =
     "Local browser MCP tools are refused on remote servers to prevent access to the local machine network.";
 pub const REMOTE_HOST_CONTROL_MCP_ERROR: &str =
@@ -45,7 +45,7 @@ pub const RPC_ATTACHED_BROWSER_MCP_ERROR: &str =
     "This session is attached to the built-in experimental.browser tools; local browser_* MCP tools are refused.";
 /// Sent in `initialize.result.instructions` for forward compatibility when OpenCode surfaces
 /// instructions from attached client MCP sockets alongside configured MCP servers.
-pub const MCP_INSTRUCTIONS: &str = "OpenCode (Rune) UI tools for sessions open in OpenCode (Rune). Load the `rune-ui` skill before writing ```ui outlines.";
+pub const MCP_INSTRUCTIONS: &str = "Shuvcode (Rune) UI tools for sessions open in Shuvcode (Rune). Load the `rune-ui` skill before writing ```ui outlines.";
 
 /// Whether an MCP tool name belongs to the legacy local `browser_*` / `browser_cdp` tool family.
 pub fn is_browser_tool(name: &str) -> bool {
