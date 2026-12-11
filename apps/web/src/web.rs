@@ -9,7 +9,7 @@ use std::cell::Cell;
 use opencode_desktop::{App, web_api};
 use wasm_bindgen::{JsCast, closure::Closure, prelude::wasm_bindgen};
 
-use crate::browser_history;
+use crate::{browser_history, icons};
 
 #[wasm_bindgen(inline_js = "export function initialPointer() {\n  const hoverNone = matchMedia('(hover: none)').matches;\n  const coarse = matchMedia('(pointer: coarse)').matches;\n  return (hoverNone ? 1 : 0) | (hoverNone && coarse ? 2 : 0);\n}\nexport function initialCpuCanvasOnly() {\n  return !(globalThis.navigator && 'gpu' in globalThis.navigator) || globalThis.RUNE_CPU_FIRST === 'only';\n}\nexport function watchPermanentCpuCanvas(onPermanent) {\n  if (typeof PerformanceObserver === 'undefined') return;\n  const marks = new Set(['web.gpu.failed', 'web.handover.failed', 'web.gpu.lost']);\n  const obs = new PerformanceObserver(list => {\n    for (const entry of list.getEntries()) {\n      if (marks.has(entry.name)) {\n        obs.disconnect();\n        onPermanent();\n        return;\n      }\n    }\n  });\n  try { obs.observe({ type: 'mark', buffered: true }); } catch {}\n}\nexport function watchKeyboardDismiss(onDismiss) {\n  let touchDown = 0;\n  window.addEventListener('touchstart', () => { touchDown++; }, { passive: true, capture: true });\n  const end = () => { touchDown = Math.max(0, touchDown - 1); };\n  window.addEventListener('touchend', end, { passive: true, capture: true });\n  window.addEventListener('touchcancel', end, { passive: true, capture: true });\n  window.addEventListener('focusout', ev => {\n    const tag = ev.target?.tagName;\n    if (tag !== 'TEXTAREA' && tag !== 'INPUT') return;\n    queueMicrotask(() => {\n      if (touchDown > 0) return;\n      const a = document.activeElement?.tagName;\n      if (a === 'TEXTAREA' || a === 'INPUT') return;\n      onDismiss();\n    });\n  });\n}\nexport function watchDevicePixelRatio(onChange) {\n  const read = () => {\n    const dpr = window.devicePixelRatio;\n    return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 0;\n  };\n  let last = read();\n  let media = null;\n  const watch = () => {\n    media?.removeEventListener('change', check);\n    media = null;\n    if (last <= 0 || typeof matchMedia !== 'function') return;\n    let m = matchMedia(`(resolution: ${last}dppx)`);\n    if (!m.matches) {\n      const wk = matchMedia(`(-webkit-device-pixel-ratio: ${last})`);\n      if (wk.matches) m = wk;\n    }\n    media = m;\n    media.addEventListener('change', check, { once: true });\n  };\n  const check = () => {\n    const next = read();\n    if (next === last) { watch(); return; }\n    last = next;\n    watch();\n    if (next > 0) onChange(next);\n  };\n  watch();\n  window.addEventListener('resize', check, { passive: true });\n  window.visualViewport?.addEventListener('resize', check, { passive: true });\n}\n")]
 extern "C" {
@@ -136,7 +136,7 @@ pub fn start(password: Option<String>) {
     CACHED_DPR.set(device_scale());
     // The page's arguments first: the storage and the app's spec read them.
     let args = page_args();
-    rune::tooling::Args::parse_from(args.clone());
+    rune::tooling::set_extra_args(args.clone());
     #[cfg(feature = "playground")]
     {
         let _ = password;
@@ -153,15 +153,19 @@ pub fn start(password: Option<String>) {
             poll: Some(poll),
             ..web_api::spec(web_api::new_preview_app)
         };
-        let app = web_api::LATE_FONTS
-            .iter()
-            .copied()
-            .filter(|&url| !web_api::is_commit_mono_font(url))
-            .fold(web_api::rune_app(app_spec).args(args), |app, url| app.font_url_later(url));
+        let app = attach_fonts(web_api::rune_app(app_spec).args(args));
         let handle = app.handle();
         let wake = web_api::launch_inbox_waker(handle.clone());
         let i18n_wake = wake.clone();
         opencode_i18n::on_loaded(move || i18n_wake());
+        let syntax_handle = handle.clone();
+        rune_kit::syntax::set_web_waker(move || {
+            syntax_handle.update(|_, tx| tx.wake_after(std::time::Duration::ZERO));
+        });
+        let mermaid_handle = handle.clone();
+        rune_kit::mermaid::set_web_waker(move || {
+            mermaid_handle.update(|_, tx| tx.wake_after(std::time::Duration::ZERO));
+        });
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
@@ -186,6 +190,7 @@ pub fn start(password: Option<String>) {
                 let opened = preview::on_ready(tx);
                 ready || opened
             });
+            icons::start_lazy_load(handle.clone());
         })
         .on_rest(web_api::rest)
         .run();
@@ -207,15 +212,19 @@ pub fn start(password: Option<String>) {
         web_api::launch_defer();
         web_api::launch_start_first_reads();
         let app_spec = rune::AppSpec { families: web_api::launch_families(), poll: Some(poll), ..web_api::spec(web_api::new_app) };
-        let app = web_api::LATE_FONTS
-            .iter()
-            .copied()
-            .filter(|&url| !web_api::is_commit_mono_font(url))
-            .fold(web_api::rune_app(app_spec).args(args), |app, url| app.font_url_later(url));
+        let app = attach_fonts(web_api::rune_app(app_spec).args(args));
         let handle = app.handle();
         let wake = web_api::launch_inbox_waker(handle.clone());
         let i18n_wake = wake.clone();
         opencode_i18n::on_loaded(move || i18n_wake());
+        let syntax_handle = handle.clone();
+        rune_kit::syntax::set_web_waker(move || {
+            syntax_handle.update(|_, tx| tx.wake_after(std::time::Duration::ZERO));
+        });
+        let mermaid_handle = handle.clone();
+        rune_kit::mermaid::set_web_waker(move || {
+            mermaid_handle.update(|_, tx| tx.wake_after(std::time::Duration::ZERO));
+        });
         browser_history::listen(handle.clone());
         sync_device_scale(handle.clone());
         sync_keyboard_dismiss(handle.clone());
@@ -238,10 +247,25 @@ pub fn start(password: Option<String>) {
         .on_ready(move |_| {
             web_api::storage_presented();
             handle.update_if(web_api::launch_ready);
+            icons::start_lazy_load(handle.clone());
         })
         .on_rest(web_api::rest)
         .run();
     }
+}
+
+/// Attaches pre-Frame-0 WOFF2 fonts (`EAGER_FONT_URLS`) and post-Frame-1 deferred fonts
+/// (`LATE_FONTS`, excluding optional on-demand `CommitMono` cuts).
+fn attach_fonts(app: rune::App<App>) -> rune::App<App> {
+    let app = web_api::EAGER_FONT_URLS
+        .iter()
+        .copied()
+        .fold(app, |app, url| app.font_url(url));
+    web_api::LATE_FONTS
+        .iter()
+        .copied()
+        .filter(|&url| !web_api::is_commit_mono_font(url))
+        .fold(app, |app, url| app.font_url_later(url))
 }
 
 /// The page's device pixel ratio, when the browser gives a usable one.

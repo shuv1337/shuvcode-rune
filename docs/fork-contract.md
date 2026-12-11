@@ -14,7 +14,7 @@ change and upstream merge.
 | --- | --- |
 | Upstream repository | `https://github.com/anomalyco/opencode-rune` (`upstream/dev`) |
 | Upstream base at fork | `99459a2c` (`Upstream ledger round 133: official to 8ec08f4913 (#1339)`) |
-| Last synced upstream commit | `eaf9fdd13` (`perf(web,ui,settings): lazy-fetch themes.json and About assets on wasm32 (#3675)`) |
+| Last synced upstream commit | `e1450ea3e` (`chore(deps,web): pin rune to 149feb2c52 and wire lazy mermaid.wasm, set_extra_args, EnterKeyHint, and keyboard polish (#3752)`) |
 | Fork repository | `https://github.com/shuv1337/shuvcode-rune` (`origin/dev`) |
 | Default branch | `dev` |
 | License | MIT (`LICENSE`, `THIRD_PARTY_NOTICES.md`) |

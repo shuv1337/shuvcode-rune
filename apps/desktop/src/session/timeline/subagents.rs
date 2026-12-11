@@ -238,6 +238,10 @@ impl SubagentsHost for App {
         self.settings.background_activity != crate::settings::BackgroundActivity::Off
     }
 
+    fn software_decorative_reduced(&self) -> bool {
+        session_view::TimelineHost::software_decorative_reduced(self)
+    }
+
     fn composer_is_empty(&self) -> bool {
         self.composer.text.trim().is_empty() && !self.composer_ext.attach.any() && !self.kernel.slots.get(&crate::quote::QUOTE).any()
     }
@@ -521,6 +525,7 @@ impl Feature<App> for SubagentsFeature {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 mod stories {
     //! A finished subagent's page: its timeline, and the composer that answers it.
 
