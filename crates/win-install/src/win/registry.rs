@@ -59,9 +59,10 @@ pub fn other_entries(p: &Product) -> Vec<String> {
     sibling_entries(p, in_family)
 }
 
-/// Setup protects upstream Rune installs too, without treating them as Shuvcode installs.
+/// Setup protects upstream Rune installs too (dev and beta under `anomaly.opencode-rune`, stable
+/// as `STABLE_ID`), without treating them as Shuvcode installs.
 pub(super) fn protected_entries(p: &Product) -> Vec<String> {
-    sibling_entries(p, |name| in_family(name) || matches_family(name, "anomaly.opencode-rune"))
+    sibling_entries(p, |name| in_family(name) || matches_family(name, "anomaly.opencode-rune") || name.eq_ignore_ascii_case(STABLE_ID))
 }
 
 fn sibling_entries(p: &Product, include: impl Fn(&str) -> bool) -> Vec<String> {
