@@ -113,7 +113,8 @@ impl RowSpec {
     }
 
     fn gap_el<S: TimelineHost>(s: &S, height: f32, divider: Option<crate::compaction::Beside>) -> El {
-        rune::el().w_full().h(Self::gap_height(s, height, divider)).inert().a11y_hidden().no_scroll_anchor().fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
+        let glide = if s.software_decorative_reduced() { rune::Spring::NONE } else { opencode_ui::roll::SLIDE };
+        rune::el().w_full().h(Self::gap_height(s, height, divider)).inert().a11y_hidden().no_scroll_anchor().fold_glide(glide).fold_feather(0.0)
     }
 
     pub(super) fn apply_shell(&self, p: &Pal, shell: Option<RowShell<'_>>, el: El) -> El {
@@ -191,7 +192,7 @@ impl RowSpec {
         if let RowContent::Gap { height, divider } = &self.content {
             let h_bits = Self::gap_height(s, *height, *divider).to_bits();
             if !eager {
-                return rune::memo(self.key.as_str(), (h_bits, ctx.reduced_motion), || {
+                return rune::memo(self.key.as_str(), (h_bits, ctx.reduced_motion, ctx.software_decorative_reduced), || {
                     ROW_BUILDS.set(ROW_BUILDS.get() + 1);
                     Self::gap_el(s, *height, *divider)
                 });
@@ -262,7 +263,7 @@ impl RowSpec {
                             [*live, ui_on],
                             [pt.to_bits(), reveal.to_bits()],
                             dw,
-                            body_scan.has(FLAG_FENCE).then(|| body.with_str(|b| s.diagrams().hidden_in(paced_slice.map_or(b, |n| &b[..n])))).flatten(),
+                            body_scan.has(FLAG_FENCE).then(|| (body.with_str(|b| s.diagrams().hidden_in(paced_slice.map_or(b, |n| &b[..n]))), body_scan.has(FLAG_MERMAID).then(rune_kit::mermaid::web_ready_generation))),
                             line,
                             (copied, wrap, math_gen, pictures, chips, own, (code, videos, inline_media)),
                         );
@@ -322,7 +323,7 @@ impl RowSpec {
                                         group_file_ver = crate::tools::script::has_open_fallback(s, &t.session, &steps).then(|| s.script_file_version(&t.session));
                                         let async_ver = (
                                             has_math.then(super::row_height::math_version_tracked),
-                                            steps_have_mermaid_fence(&steps).then(|| s.diagrams().open_id()),
+                                            steps_have_mermaid_fence(&steps).then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation())),
                                             has_code_links.then(|| s.code_links_version(&t.session)),
                                             group_file_ver,
                                         );
@@ -490,7 +491,7 @@ impl RowSpec {
                                         h.finish()
                                     };
                                     let copied = (open || shutting).then(|| crate::copied::stamp(s));
-                                    let async_ver = (has_math.then(|| super::row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| s.diagrams().open_id()));
+                                    let async_ver = (has_math.then(|| super::row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation())));
                                     let ver = (turn_cx, content_hash, group.as_ref(), [live, *thinking, open, shutting], [pt.to_bits(), fade.to_bits()], copied, async_ver);
                                     let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_THOUGHT, ver);
                                     if let Some(w) = cache && !live {
@@ -601,7 +602,7 @@ impl RowSpec {
                     let ver = (
                         cx.base,
                         (id, &**from, &*diff.files, diff.pt.to_bits()),
-                        (ctx.fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), s.session_directory(&t.session)),
+                        (ctx.fold, [open, shutting], expanded.stamp_parts("tool:turn-diff-", id, "/"), expanded.stamp_parts(crate::disclosure::DIFF_GAP_PREFIX, &t.session, ":tool:turn-diff-"), s.session_directory(&t.session)),
                         crate::turn_diff::state_stamp(&state, open || shutting),
                     );
                     return self.memo_row(p, shell, stamp_cache::TAG_TURN_DIFF, ver, || {

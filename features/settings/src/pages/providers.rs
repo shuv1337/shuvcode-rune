@@ -269,6 +269,11 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .map(|(seq, i)| (seq, i.id.clone(), i.name.clone()))
         .collect();
     popular.sort_unstable_by_key(|(seq, id, _)| (POPULAR.iter().position(|p| p == id), *seq));
+    // Claude Agent connects from Anthropic's row while both are still to connect (`providers.tsx`
+    // `popular`, `providers/catalog/order.ts` `listedUnder`, `opencode#70138`).
+    if popular.iter().any(|(_, id, _)| id == "anthropic") {
+        popular.retain(|(_, id, _)| id != "claude-agent");
+    }
     let more_words = t!("dialog.provider.viewAll");
     let more = text(more_words)
         .key("settings-providers-view-all")
@@ -337,10 +342,11 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
             .on_press(|s: &mut H, tx: &mut Tx| toggle_console_providers(s, tx))
             .child(text(count_label).font(super::NAME_REGULAR).color(p.muted).group_color(p.text))
             .child(
-                icon(&ic::CHEVRON_DOWN, 14.0)
-                    .color(p.icon_muted)
-                    .rotate(if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 })
-                    .mirror_in_rtl(),
+                opencode_ui::style::turn_icon(
+                    icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon_muted),
+                    if expanded { 0.0 } else { -std::f32::consts::FRAC_PI_2 },
+                )
+                .mirror_in_rtl(),
             )
     });
     let summary = row()
@@ -418,11 +424,12 @@ fn console_row<H: SettingsHost + PopupHost + 'static>(
                     .on_press(move |s: &mut H, tx: &mut Tx| super::models::open_for_provider(s, &pid, tx))
                     .child(text(label).font(super::NAME_REGULAR).color(p.text).truncate())
                     .child(
-                        icon(&ic::CHEVRON_DOWN, 14.0)
-                            .color(p.icon)
-                            .rotate(-std::f32::consts::FRAC_PI_2)
-                            .mirror_in_rtl()
-                            .group_opacity(0.0, 1.0),
+                        opencode_ui::style::turn_icon(
+                            icon(&ic::CHEVRON_DOWN, 14.0).color(p.icon),
+                            -std::f32::consts::FRAC_PI_2,
+                        )
+                        .mirror_in_rtl()
+                        .group_opacity(0.0, 1.0),
                     ),
             );
         }

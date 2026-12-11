@@ -5,7 +5,7 @@ mod rows;
 mod sections;
 
 use opencode_kit::model::{Model, effort_label};
-use rune::{Align, Color, El, KeyPlatform, Side, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, KeyPlatform, Spring, TextStyle, Transition, Tx, col, el, icon, row, text};
 
 use super::actions::set_view;
 use super::state::{
@@ -202,6 +202,18 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .map(|row| super::tune::tune_bar::<S>(s, p, row, has_any_speeds, &active_speeds));
     let hints = super::tune::hints_footer(p, view, single, active.as_ref(), !active_speeds.is_empty());
 
+    // The clip goes on a child: on the surface it would clip its own elevation shadows and ring.
+    let inner = col()
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .clip_rounded(8.0)
+        .child(search_bar)
+        .child(rune::hairline(p.border_muted).w_full())
+        .child(list_body)
+        .children(tune)
+        .child(hints);
+
     let surface = col()
         .key("model-presets")
         .role("menu")
@@ -210,19 +222,18 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .radius(8.0)
         .fill(p.layer1)
         .elevate(p.floating)
-        .clip_rounded(8.0)
         .transition(Transition::none())
         .motion(Spring::NONE)
         .instant_changes()
         .preserve_focus_on_press(true)
         .on_press(|_: &mut S| {})
-        .child(search_bar)
-        .child(rune::hairline(p.border_muted).w_full())
-        .child(list_body)
-        .children(tune)
-        .child(hints);
+        .child(inner);
 
-    let anchored = pop::place(s.knobs(), surface, Kind::Model.key(), Side::Top, Align::Start, 6.0);
+    // One side for as long as it is open. Official's is Kobalte's `placement="top-start"` with
+    // its default flip (`preset-menu.tsx:297`), which is plainly a bug here: on a new session
+    // the short Favorites list fits above the composer and a search's longer one doesn't, so
+    // the menu jumped over its trigger between two keystrokes.
+    let anchored = pop::place_pinned(s.knobs(), surface, Kind::Model.key(), s.picker_presets_side(), Align::Start, 6.0);
     let mut out = vec![scrim, anchored];
 
     if let (Some(sel_idx), Some(row)) = (pk.preset_menu.speeds_open, active.as_ref())
